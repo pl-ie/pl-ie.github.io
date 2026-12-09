@@ -27,6 +27,8 @@ MODEL_DIR=""             # local model folder (model.onnx + config.json)
 CHUNK_CHARS=1200         # text is synthesized in chunks of about this size
 
 RECORD_MODE=false
+LIVE_STATUS=false        # chunk counter on the last terminal row (live mode)
+LIVE_ROWS=0
 REALTIME=false           # Throttle recording to a fraction of real-time speed (less heat)
 REALTIME_PCT=100         # Throttle level in percent of real-time (100 = 1:1)
 OUTPUT_FILE=""
@@ -103,6 +105,7 @@ release_wakelock() {
 }
 
 cleanup() {
+    live_status_off
     release_wakelock
     if [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ]; then
         pkill -f "$WORKDIR/" 2>/dev/null
@@ -196,11 +199,39 @@ load_last_voice() {
     fi
 }
 
+# --- LIVE MODE STATUS ROW ---
+# Reserves the last terminal row for a chunk counter by limiting the scroll
+# region, so mpv output never overwrites it.
+live_status_on() {
+    LIVE_ROWS=$(stty size 2>/dev/null </dev/tty | cut -d' ' -f1)
+    if [ -z "$LIVE_ROWS" ] || [ "$LIVE_ROWS" -lt 6 ]; then
+        LIVE_STATUS=false
+        return
+    fi
+    LIVE_STATUS=true
+    printf '\033[1;%dr\033[%d;1H' $((LIVE_ROWS - 1)) $((LIVE_ROWS - 1)) 2>/dev/null >/dev/tty
+    live_status 0
+}
+
+live_status() {
+    local n="$1"
+    local pct10=$((n * 1000 / CHUNK_COUNT))
+    printf '\0337\033[%d;1H\033[K\033[0;36mchunks %d/%d [%d.%d%%]\033[0m\0338' \
+        "$LIVE_ROWS" "$n" "$CHUNK_COUNT" $((pct10 / 10)) $((pct10 % 10)) 2>/dev/null >/dev/tty
+}
+
+live_status_off() {
+    if [ "$LIVE_STATUS" = true ]; then
+        printf '\033[r\033[%d;1H\033[K' "$LIVE_ROWS" 2>/dev/null >/dev/tty
+        LIVE_STATUS=false
+    fi
+}
+
 # --- AUDIO PRODUCER ---
 # Synthesizes the chunks one by one with Wilga and writes raw 16-bit mono PCM
 # to stdout. Honors the pause flag between chunks.
 produce_audio() {
-    local f wav saved=false
+    local f wav n=0 saved=false
     for f in "$WORKDIR"/chunk_*.txt; do
         while [ -f "$PAUSE_FLAG" ]; do sleep 0.3; done
         wav="${f%.txt}.wav"
@@ -216,6 +247,10 @@ produce_audio() {
         sox "$wav" -t raw -r "$SAMPLE_RATE" -b 16 -e signed-integer -c 1 - \
             pad 0 "$SENTENCE_GAP" 2>>"$ERR_LOG" || return 1
         rm -f "$f" "$wav"
+        n=$((n + 1))
+        if [ "$LIVE_STATUS" = true ]; then
+            live_status "$n"
+        fi
     done
 }
 
@@ -480,9 +515,11 @@ main() {
             while kill -0 $pipeline_pid 2>/dev/null; do
                 elapsed=$(($(date +%s) - start_time))
                 left=$(ls "$WORKDIR"/chunk_*.txt 2>/dev/null | wc -l)
-                printf "\r\033[K${CYAN}REC %02d:%02d:%02d  %d/%d${NC}" \
+                done_n=$((CHUNK_COUNT - left))
+                pct10=$((done_n * 1000 / CHUNK_COUNT))
+                printf "\r\033[K${CYAN}REC %02d:%02d:%02d  %d/%d [%d.%d%%]${NC}" \
                     $((elapsed/3600)) $(((elapsed%3600)/60)) $((elapsed%60)) \
-                    $((CHUNK_COUNT - left)) "$CHUNK_COUNT"
+                    "$done_n" "$CHUNK_COUNT" $((pct10/10)) $((pct10%10))
                 sleep 1
             done
         ) &
@@ -584,6 +621,7 @@ main() {
         echo -e "${CYAN}  q       : Quit${NC}"
 
         echo -e "${GREEN}⚡ TTS START: Wilga [${LANG_CODE} / ${voice_label}]${NC}"
+        live_status_on
         produce_audio | \
         mpv --no-video --vo=null \
             --no-input-default-bindings \
@@ -592,6 +630,8 @@ main() {
             --cache=yes --cache-secs=300 \
             --demuxer=rawaudio --demuxer-rawaudio-rate=$SAMPLE_RATE \
             --demuxer-rawaudio-channels=1 --demuxer-rawaudio-format=s16le -
+
+        live_status_off
 
         if [ -f "$WORKDIR/failed" ]; then
             echo -e "${RED}❌ Wilga failed. Last log lines:${NC}"
