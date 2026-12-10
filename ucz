@@ -261,7 +261,7 @@ produce_audio() {
 throttle() {
     if [ "$REALTIME" = true ]; then
         # 16-bit mono = 2 bytes per sample
-        pv -q -L "$((SAMPLE_RATE * 2 * REALTIME_PCT / 100))"
+        pv -q -N "ucz_$$" -L "$((SAMPLE_RATE * 2 * REALTIME_PCT / 100))"
     else
         cat
     fi
@@ -358,6 +358,7 @@ main() {
         echo -e "${GREEN}Recording modes:${NC}"
         echo -e "  ${CYAN}-r${NC}  [name]     Record at full speed"
         echo -e "  ${CYAN}-nr${NC} [pct] [name]  Record throttled to pct% of real-time (default 100 = 1:1, needs 'pv')"
+        echo -e "  ${CYAN}f${NC}  (key, during -nr) Toggle full speed on/off"
         echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
         exit 0
     fi
@@ -499,7 +500,10 @@ main() {
 
     if [ "$RECORD_MODE" = true ]; then
         echo -e "${YELLOW}🎙️  RECORDING TO: ${OUTPUT_FILE}${NC}"
-        echo -e "${CYAN}  SPACE : Pause / Resume recording${NC}"
+        echo -e "${CYAN}  SPACE or p : Pause / Resume recording${NC}"
+        if [ "$REALTIME" = true ]; then
+            echo -e "${CYAN}  f          : Full speed on/off (back to ${REALTIME_PCT}%)${NC}"
+        fi
         echo -e "${GREEN}⚡ TTS START: Wilga [${LANG_CODE} / ${voice_label}]${NC}"
 
         local start_time=$(date +%s)
@@ -517,9 +521,11 @@ main() {
                 left=$(ls "$WORKDIR"/chunk_*.txt 2>/dev/null | wc -l)
                 done_n=$((CHUNK_COUNT - left))
                 pct10=$((done_n * 1000 / CHUNK_COUNT))
-                printf "\r\033[K${CYAN}REC %02d:%02d:%02d  %d/%d [%d.%d%%]${NC}" \
+                mode_mark=""
+                [ -f "$WORKDIR/fullspeed" ] && mode_mark=" ${YELLOW}FULL"
+                printf "\r\033[K${CYAN}REC %02d:%02d:%02d  %d/%d [%d.%d%%]%b${NC}" \
                     $((elapsed/3600)) $(((elapsed%3600)/60)) $((elapsed%60)) \
-                    "$done_n" "$CHUNK_COUNT" $((pct10/10)) $((pct10%10))
+                    "$done_n" "$CHUNK_COUNT" $((pct10/10)) $((pct10%10)) "$mode_mark"
                 sleep 1
             done
         ) &
@@ -530,7 +536,7 @@ main() {
             stty -icanon -echo min 1 time 0 </dev/tty
             while kill -0 $pipeline_pid 2>/dev/null; do
                 char=$(dd bs=1 count=1 2>/dev/null </dev/tty)
-                if [ "$char" = " " ]; then
+                if [ "$char" = " " ] || [ "$char" = "p" ] || [ "$char" = "P" ]; then
                     if [ ! -f "$PAUSE_FLAG" ]; then
                         # Stop the running synthesis and hold the next chunk
                         touch "$PAUSE_FLAG"
@@ -540,6 +546,28 @@ main() {
                         pkill -CONT -f "$WORKDIR/chunk_" 2>/dev/null
                         rm -f "$PAUSE_FLAG"
                         printf "\r\033[K${GREEN}▶  Resuming recording...${NC}\n" >/dev/tty
+                    fi
+                elif [ "$REALTIME" = true ] && { [ "$char" = "f" ] || [ "$char" = "F" ]; }; then
+                    # Toggle the pv rate limit of the running pipeline
+                    local pv_pid new_rate
+                    pv_pid=$(pgrep -f "pv .*-N ucz_$$" | head -1)
+                    if [ -z "$pv_pid" ]; then
+                        printf "\r\033[K${RED}⚠️  pv process not found${NC}\n" >/dev/tty
+                    elif [ ! -f "$WORKDIR/fullspeed" ]; then
+                        if pv -R "$pv_pid" -L 1000000000 >/dev/null 2>&1; then
+                            touch "$WORKDIR/fullspeed"
+                            printf "\r\033[K${YELLOW}⚡ Full speed (limit removed)${NC}\n" >/dev/tty
+                        else
+                            printf "\r\033[K${RED}⚠️  pv -R failed (pv too old?)${NC}\n" >/dev/tty
+                        fi
+                    else
+                        new_rate=$((SAMPLE_RATE * 2 * REALTIME_PCT / 100))
+                        if pv -R "$pv_pid" -L "$new_rate" >/dev/null 2>&1; then
+                            rm -f "$WORKDIR/fullspeed"
+                            printf "\r\033[K${CYAN}🐢 Throttled again: ${REALTIME_PCT}%% of real-time${NC}\n" >/dev/tty
+                        else
+                            printf "\r\033[K${RED}⚠️  pv -R failed${NC}\n" >/dev/tty
+                        fi
                     fi
                 fi
             done
