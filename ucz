@@ -521,11 +521,23 @@ main() {
                 left=$(ls "$WORKDIR"/chunk_*.txt 2>/dev/null | wc -l)
                 done_n=$((CHUNK_COUNT - left))
                 pct10=$((done_n * 1000 / CHUNK_COUNT))
-                mode_mark=""
-                [ -f "$WORKDIR/fullspeed" ] && mode_mark=" ${YELLOW}FULL"
-                printf "\r\033[K${CYAN}REC %02d:%02d:%02d  %d/%d [%d.%d%%]%b${NC}" \
-                    $((elapsed/3600)) $(((elapsed%3600)/60)) $((elapsed%60)) \
-                    "$done_n" "$CHUNK_COUNT" $((pct10/10)) $((pct10%10)) "$mode_mark"
+                # -r has no limit (FULL); -nr shows its percentage, FULL after the f key
+                if [ "$REALTIME" != true ] || [ -f "$WORKDIR/fullspeed" ]; then
+                    mode_txt="FULL"; mode_col="$RED"
+                else
+                    mode_txt="$REALTIME_PCT"; mode_col="$YELLOW"
+                fi
+                time_txt=$(printf "%02d:%02d:%02d" $((elapsed/3600)) $(((elapsed%3600)/60)) $((elapsed%60)))
+                body="$time_txt $done_n/$CHUNK_COUNT [$((pct10/10)).$((pct10%10))%] $mode_txt"
+                # Drop the REC label when the line would not fit the terminal width
+                cols=$(stty size 2>/dev/null </dev/tty | cut -d' ' -f2)
+                [ -z "$cols" ] && cols=80
+                label="REC "
+                if [ $((${#label} + ${#body})) -ge "$cols" ]; then
+                    label=""
+                fi
+                printf "\r\033[K${CYAN}%s%s %d/%d [%d.%d%%] ${mode_col}%s${NC}" \
+                    "$label" "$time_txt" "$done_n" "$CHUNK_COUNT" $((pct10/10)) $((pct10%10)) "$mode_txt"
                 sleep 1
             done
         ) &
@@ -556,7 +568,7 @@ main() {
                     elif [ ! -f "$WORKDIR/fullspeed" ]; then
                         if pv -R "$pv_pid" -L 1000000000 >/dev/null 2>&1; then
                             touch "$WORKDIR/fullspeed"
-                            printf "\r\033[K${YELLOW}⚡ Full speed (limit removed)${NC}\n" >/dev/tty
+                            printf "\r\033[K${RED}⚡ Full speed (limit removed, was ${REALTIME_PCT}%%)${NC}\n" >/dev/tty
                         else
                             printf "\r\033[K${RED}⚠️  pv -R failed (pv too old?)${NC}\n" >/dev/tty
                         fi
