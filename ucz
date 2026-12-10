@@ -4,7 +4,12 @@ WILGA_ENV="${WILGA_ENV:-$HOME/wilga-env}"
 source "$WILGA_ENV/bin/activate" 2>/dev/null
 
 # ========================================================================
-# UCZ v8.0 - Wilga Edition + Wake Lock Support + Real-time Record
+# UCZ v8.7 - Wilga Edition + Wake Lock Support + Real-time Record
+#
+# v8.1: fixed "q" hanging in live mode on systems where sox does not die
+#       from SIGPIPE (sox-ng on Ubuntu 26.04 reports "Broken pipe" but exits
+#       with code 0, so the producer kept synthesizing after mpv quit).
+#       The producer is now stopped explicitly as soon as mpv exits.
 # ========================================================================
 
 WORKDIR=""
@@ -27,11 +32,12 @@ MODEL_DIR=""             # local model folder (model.onnx + config.json)
 CHUNK_CHARS=1200         # text is synthesized in chunks of about this size
 
 RECORD_MODE=false
-LIVE_STATUS=false        # chunk counter on the last terminal row (live mode)
-LIVE_ROWS=0
 REALTIME=false           # Throttle recording to a fraction of real-time speed (less heat)
 REALTIME_PCT=100         # Throttle level in percent of real-time (100 = 1:1)
 OUTPUT_FILE=""
+
+PROD_PID=""              # PID of the live-mode audio producer
+PROD_FD=""               # file descriptor mpv reads the producer output from
 
 # Colors
 RED='\033[0;31m'
@@ -53,7 +59,9 @@ acquire_wakelock() {
             return 1
         fi
     else
-        if command -v systemd-inhibit &> /dev/null; then
+        # systemd-inhibit only works when systemd is actually running
+        # (it is not inside proot), so check for that as well.
+        if command -v systemd-inhibit &> /dev/null && [ -d /run/systemd/system ]; then
             systemd-inhibit --what=sleep:idle --who="UCZ TTS" --why="Recording/Playback audio" \
                 sleep infinity &
             local inhibit_pid=$!
@@ -92,7 +100,8 @@ release_wakelock() {
             echo -e "${CYAN}🔓 Wake lock released (Termux)${NC}"
         fi
     else
-        local wakelock_pid=$(cat "$WAKELOCK_FILE" 2>/dev/null)
+        local wakelock_pid
+        wakelock_pid=$(cat "$WAKELOCK_FILE" 2>/dev/null)
         if [ -n "$wakelock_pid" ]; then
             if kill -0 "$wakelock_pid" 2>/dev/null; then
                 kill "$wakelock_pid" 2>/dev/null
@@ -104,8 +113,25 @@ release_wakelock() {
     rm -f "$WAKELOCK_FILE"
 }
 
+# --- STOP THE LIVE PRODUCER ---
+# Sets the stop flag, ends the producer subshell and any wilga/sox it is
+# running. Safe to call more than once.
+stop_producer() {
+    if [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ]; then
+        touch "$WORKDIR/stop"
+    fi
+    if [ -n "$PROD_PID" ]; then
+        kill -TERM "$PROD_PID" 2>/dev/null
+        PROD_PID=""
+    fi
+    if [ -n "$WORKDIR" ]; then
+        pkill -TERM -f "$WORKDIR/chunk_" 2>/dev/null
+    fi
+    return 0
+}
+
 cleanup() {
-    live_status_off
+    stop_producer
     release_wakelock
     if [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ]; then
         pkill -f "$WORKDIR/" 2>/dev/null
@@ -199,43 +225,48 @@ load_last_voice() {
     fi
 }
 
-# --- LIVE MODE STATUS ROW ---
-# Reserves the last terminal row for a chunk counter by limiting the scroll
-# region, so mpv output never overwrites it.
-live_status_on() {
-    LIVE_ROWS=$(stty size 2>/dev/null </dev/tty | cut -d' ' -f1)
-    if [ -z "$LIVE_ROWS" ] || [ "$LIVE_ROWS" -lt 6 ]; then
-        LIVE_STATUS=false
-        return
-    fi
-    LIVE_STATUS=true
-    printf '\033[1;%dr\033[%d;1H' $((LIVE_ROWS - 1)) $((LIVE_ROWS - 1)) 2>/dev/null >/dev/tty
-    live_status 0
-}
-
-live_status() {
-    local n="$1"
-    local pct10=$((n * 1000 / CHUNK_COUNT))
-    printf '\0337\033[%d;1H\033[K\033[0;36mchunks %d/%d [%d.%d%%]\033[0m\0338' \
-        "$LIVE_ROWS" "$n" "$CHUNK_COUNT" $((pct10 / 10)) $((pct10 % 10)) 2>/dev/null >/dev/tty
-}
-
-live_status_off() {
-    if [ "$LIVE_STATUS" = true ]; then
-        printf '\033[r\033[%d;1H\033[K' "$LIVE_ROWS" 2>/dev/null >/dev/tty
-        LIVE_STATUS=false
-    fi
+# --- LIVE MODE PROGRESS ---
+# The chunk counter is shown inside mpv's own status line (redrawn in place),
+# so it never jumps around the screen. The producer writes the number of
+# finished chunks to a file; a tiny Lua script inside mpv reads it.
+write_progress_script() {
+    local lua="$1"
+    cat > "$lua" <<'LUA'
+local pfile = "PROGRESS_FILE"
+local total = TOTAL_CHUNKS
+local function update()
+    local n = 0
+    local h = io.open(pfile, "r")
+    if h then
+        n = tonumber(h:read("*l")) or 0
+        h:close()
+    end
+    local cache = math.floor(mp.get_property_number("demuxer-cache-duration") or 0)
+    mp.set_property("options/term-status-msg",
+        string.format("${time-pos} / ${duration} (${percent-pos}%%)\nChunks %d/%d | Cache: %ds", n, total, cache))
+end
+mp.add_periodic_timer(1, update)
+update()
+LUA
+    sed -i "s|PROGRESS_FILE|$WORKDIR/progress|; s|TOTAL_CHUNKS|$CHUNK_COUNT|" "$lua"
 }
 
 # --- AUDIO PRODUCER ---
 # Synthesizes the chunks one by one with Wilga and writes raw 16-bit mono PCM
-# to stdout. Honors the pause flag between chunks.
+# to stdout. Honors the pause flag between chunks and the stop flag, which
+# the main process sets as soon as the player has exited.
 produce_audio() {
     local f wav n=0 saved=false
     for f in "$WORKDIR"/chunk_*.txt; do
-        while [ -f "$PAUSE_FLAG" ]; do sleep 0.3; done
+        [ -f "$WORKDIR/stop" ] && return 0
+        while [ -f "$PAUSE_FLAG" ]; do
+            [ -f "$WORKDIR/stop" ] && return 0
+            sleep 0.3
+        done
         wav="${f%.txt}.wav"
         if ! wilga "${WILGA_ARGS[@]}" -f "$f" -o "$wav" >/dev/null 2>>"$ERR_LOG"; then
+            # A synthesis killed because of "quit" is not a real failure
+            [ -f "$WORKDIR/stop" ] && return 0
             touch "$WORKDIR/failed"
             return 1
         fi
@@ -244,13 +275,15 @@ produce_audio() {
             saved=true
         fi
         # Convert to raw PCM and add the sentence gap after the chunk
-        sox "$wav" -t raw -r "$SAMPLE_RATE" -b 16 -e signed-integer -c 1 - \
-            pad 0 "$SENTENCE_GAP" 2>>"$ERR_LOG" || return 1
+        if ! sox "$wav" -t raw -r "$SAMPLE_RATE" -b 16 -e signed-integer -c 1 - \
+                pad 0 "$SENTENCE_GAP" 2>>"$ERR_LOG"; then
+            # Player closed the pipe (or sox was killed): stop quietly
+            return 0
+        fi
+        [ -f "$WORKDIR/stop" ] && return 0
         rm -f "$f" "$wav"
         n=$((n + 1))
-        if [ "$LIVE_STATUS" = true ]; then
-            live_status "$n"
-        fi
+        echo "$n" > "$WORKDIR/progress"
     done
 }
 
@@ -282,6 +315,8 @@ r seek 0 absolute
 9 add volume -5
 0 add volume +5
 o show-text "Buffer: ${demuxer-cache-duration}s cached" 5000
+ENTER ignore
+KP_ENTER ignore
 q quit
 EOF
 }
@@ -323,7 +358,7 @@ main() {
 
     if [ -z "$1" ]; then
         echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
-        echo -e "${YELLOW}🎙️  UCZ v8.0 - Universal TTS Reader (Wilga + Wake Lock + Real-time Record)${NC}"
+        echo -e "${YELLOW}🎙️  UCZ v8.7 - Universal TTS Reader (Wilga + Wake Lock + Real-time Record)${NC}"
         echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
         echo -e "${GREEN}Usage:${NC}"
         echo -e "  ${YELLOW}ucz file.txt${NC}                              # Read aloud (live)"
@@ -528,16 +563,19 @@ main() {
                     mode_txt="$REALTIME_PCT"; mode_col="$YELLOW"
                 fi
                 time_txt=$(printf "%02d:%02d:%02d" $((elapsed/3600)) $(((elapsed%3600)/60)) $((elapsed%60)))
-                body="$time_txt $done_n/$CHUNK_COUNT [$((pct10/10)).$((pct10%10))%] $mode_txt"
-                # Drop the REC label when the line would not fit the terminal width
+                pct_txt="$((pct10/10)).$((pct10%10))%"
                 cols=$(stty size 2>/dev/null </dev/tty | cut -d' ' -f2)
                 [ -z "$cols" ] && cols=80
-                label="REC "
-                if [ $((${#label} + ${#body})) -ge "$cols" ]; then
-                    label=""
+                # Pick the longest variant that fits in one terminal row;
+                # a wrapped line would make every refresh print a new row.
+                head_txt="REC $time_txt | Chunks $done_n/$CHUNK_COUNT [$pct_txt]"
+                if [ $((${#head_txt} + 1 + ${#mode_txt})) -ge "$cols" ]; then
+                    head_txt="$time_txt | Chunks $done_n/$CHUNK_COUNT [$pct_txt]"
                 fi
-                printf "\r\033[K${CYAN}%s%s %d/%d [%d.%d%%] ${mode_col}%s${NC}" \
-                    "$label" "$time_txt" "$done_n" "$CHUNK_COUNT" $((pct10/10)) $((pct10%10)) "$mode_txt"
+                if [ $((${#head_txt} + 1 + ${#mode_txt})) -ge "$cols" ]; then
+                    head_txt="$time_txt $done_n/$CHUNK_COUNT [$pct_txt]"
+                fi
+                printf "\r\033[K${CYAN}%s ${mode_col}%s${NC}" "$head_txt" "$mode_txt"
                 sleep 1
             done
         ) &
@@ -661,17 +699,29 @@ main() {
         echo -e "${CYAN}  q       : Quit${NC}"
 
         echo -e "${GREEN}⚡ TTS START: Wilga [${LANG_CODE} / ${voice_label}]${NC}"
-        live_status_on
-        produce_audio | \
+        write_progress_script "$WORKDIR/progress.lua"
+        echo 0 > "$WORKDIR/progress"
+
+        # The producer runs as a separate process whose PID we know, so it can
+        # be stopped explicitly when mpv exits. A plain "producer | mpv" pipe
+        # relies on SIGPIPE, which sox-ng (Ubuntu 26.04) does not die from.
+        exec {PROD_FD}< <(produce_audio)
+        PROD_PID=$!
+
         mpv --no-video --vo=null \
             --no-input-default-bindings \
             --input-conf="$input_conf" \
             --force-seekable=yes \
             --cache=yes --cache-secs=300 \
             --demuxer=rawaudio --demuxer-rawaudio-rate=$SAMPLE_RATE \
-            --demuxer-rawaudio-channels=1 --demuxer-rawaudio-format=s16le -
+            --demuxer-rawaudio-channels=1 --demuxer-rawaudio-format=s16le \
+            --script="$WORKDIR/progress.lua" \
+            - <&"$PROD_FD"
 
-        live_status_off
+        # mpv has exited (quit or end of audio): stop the producer and any
+        # wilga/sox it is still running, then release the pipe.
+        stop_producer
+        exec {PROD_FD}<&-
 
         if [ -f "$WORKDIR/failed" ]; then
             echo -e "${RED}❌ Wilga failed. Last log lines:${NC}"

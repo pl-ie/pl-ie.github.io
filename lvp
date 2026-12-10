@@ -1,9 +1,18 @@
 #!/usr/bin/env bash
-# LVP - List Viewer Player v1.9
+# LVP - List Viewer Player v2.2
 # Auto-scrolling viewer of media files, ONE track per page, with track length.
 # Made for a tiny split-screen window (5-6 lines), also works in a full window.
 # Based on mt / mtp / mpl (same colors, same file types, same watch_later dir).
 #
+# v2.2: in sample mode (-s) two more keys inside mpv: "g" = go to track number and
+#       "p" = play this track in full (from the same spot; n / b then move in full
+#       too; at the end of the track or on "q" you are back in the list, where -s is
+#       still on).
+# v2.1: -s [SEC] = sample mode for "p": starting with the shown track, every track
+#       plays only its first SEC seconds (default 15, 1-3600) and the next one
+#       follows by itself. Inside mpv: n / b = next / previous track, s = new sample
+#       length, q = back to the list. The scroll interval of the list (the "s" key
+#       in the list) is a separate setting and is not affected.
 # v1.9: added "r" = -2 sec to the scroll interval.
 # v1.8: fixed SPACE (pause). "read" without IFS= swallows the space character,
 #       so the key arrived as an empty string and never matched " ".
@@ -17,8 +26,11 @@
 #                               (case-insensitive), e.g. lvp -p book
 #   lvp -p "phrase" /path     - same, in the specified directory
 #   lvp -p "" ...             - empty phrase = all files
+#   lvp -s [SEC]              - sample mode: "p" plays only the first SEC seconds
+#                               (default 15) of every track, then the next one
 # Options:
 #   -p PHRASE   phrase to look for in the file name (case-insensitive)
+#   -s [SEC]    sample mode: length of one sample in seconds (default 15)
 #   -h          show this help
 #
 # Controls:
@@ -28,6 +40,11 @@
 #   v            - view the fav playlist as "N) title length" rows (n / b = page,
 #                  r = remove an entry (asks for its number), q = back to the list)
 #   p            - play the CURRENT track only in mpv (q = back to the list)
+#                  With -s: samples of every track, starting with the CURRENT one.
+#                  Inside mpv n / b = next / previous track, s = new sample length
+#                  (1-3600 sec, empty = keep), g = go to track number, p = play this
+#                  track in full (same spot; then n / b move in full too), q = back
+#                  to the list.
 #   SPACE or 5   - pause / resume auto-scroll
 #   b / n        - back / next track (manual scroll; also 4 / 6, PgUp / PgDn)
 #   g            - go to track number (type a number, ENTER)
@@ -43,7 +60,7 @@
 #
 # Play the playlist later with:  mpv --no-video <dirname>.m3u8
 
-VERSION="1.9"
+VERSION="2.2"
 
 # =============================================================
 # === COLORS (same as mt / mtp) ===
@@ -65,6 +82,7 @@ DURATION_CACHE=$(mktemp)      # "HH:MM:SS (done/all)" written by the background 
 DUR_DB=$(mktemp)              # lines: "seconds<TAB>path"
 CALC_PID=""                   # background duration scan
 INTERVAL=7                    # seconds between automatic page turns
+TSAMPLE=0                     # -s: seconds of each track that "p" plays (0 = off); independent of INTERVAL
 REMAIN=$INTERVAL              # seconds left until the next page
 CURRENT=0                     # index of the track shown (1 track per page)
 PAUSED=0
@@ -501,6 +519,105 @@ MPVCONF
 }
 
 # =============================================================
+# === SAMPLE MODE (-s): "p" plays the first SEC seconds of each track ===
+# =============================================================
+# Starting with the shown track, every track plays from its start for TSAMPLE
+# seconds only, then the next one starts by itself; after the last one you are
+# back in the list. mpv exits with a code that tells this loop what happened:
+# 0 = the sample (or a shorter track) ended, 10 = n (next), 11 = b (previous),
+# 14 = s (new sample length), 16 = g (go to track number), 13 = q (back to the
+# list), 15 = p (play this track in full: mpv stores the position, "sample" is
+# switched off for the rest of this play session and the track continues from the
+# same spot with the normal resume / save options; at its end you are back in the
+# list, where -s is still on). In sample mode saved positions are never used or
+# overwritten (--end is an absolute position, so a resume position would end the
+# sample at once). The scroll interval of the list is not affected.
+_play_samples() {
+    local f conf rc dir=1 tries=0 total=${#ALL_FILES[@]} sample=1 end_opts=() smp=""
+    if ! command -v mpv >/dev/null 2>&1; then
+        MSG="mpv not found"; MSG_TTL=3
+        return 0
+    fi
+    mkdir -p "$WATCH_LATER_BASE"
+    conf=$(mktemp)
+    cat > "$conf" <<'MPVCONF'
+SPACE cycle pause
+4 add volume -5
+6 add volume +5
+, seek -10 relative+keyframes
+. seek +10 relative+keyframes
+LEFT seek -20 relative+keyframes
+RIGHT seek +20 relative+keyframes
+UP seek +120 relative+keyframes
+DOWN seek -120 relative+keyframes
+HOME seek 0 absolute
+n quit 10
+b quit 11
+s quit 14
+g quit 16
+p quit-watch-later 15
+q quit 13
+MPVCONF
+    # give CTRL+Z back to the terminal while mpv runs
+    printf '\033[?25h\033[H\033[J'
+    [[ -n "$ORIG_STTY" ]] && stty "$ORIG_STTY" 2>/dev/null </dev/tty
+    while :; do
+        f="${ALL_FILES[$CURRENT]}"
+        if [[ ! -f "$f" ]]; then
+            # file vanished: skip it in the direction used last (stop after a full lap)
+            (( ++tries >= total )) && break
+            if (( dir > 0 )); then _next; else _prev; fi
+            continue
+        fi
+        tries=0
+        # Sample mode: every track plays from its start for TSAMPLE seconds only
+        # (--end is an absolute position, so a saved resume position must be ignored).
+        # Built here, so a new length chosen with "s" is used from the next start, and
+        # "p" (sample = 0) switches to the normal options: resume + save the position.
+        end_opts=(); smp=""
+        if (( sample )); then
+            end_opts=(--no-resume-playback --no-save-position-on-quit --end="$TSAMPLE")
+            smp=" [${TSAMPLE}s]"
+        fi
+        printf '\033[H\033[J'
+        mpv \
+            --no-video \
+            --audio-display=no \
+            --no-input-default-bindings \
+            --input-conf="$conf" \
+            --volume=70 \
+            --save-position-on-quit \
+            --resume-playback \
+            --watch-later-directory="$WATCH_LATER_BASE" \
+            --watch-later-options-remove=pause \
+            "${end_opts[@]}" \
+            --term-status-msg='${time-pos}/${duration} | V:${volume}%' \
+            --term-playing-msg="${_MC}▶ $((CURRENT + 1))/${total}${smp} \${filename}${_MR}" \
+            -- "$f"
+        rc=$?
+        case "$rc" in
+            0)  # the sample ended: on to the next track, after the last one back to the list
+                if (( sample && CURRENT < total - 1 )); then dir=1; _next; else break; fi ;;
+            10) dir=1;  _next ;;
+            11) dir=-1; _prev ;;
+            14) # s = new sample length; the same track starts again with it (empty input = keep)
+                printf '\033[H\033[J'
+                _ask_number "Sample length in seconds" 1 3600 "$TSAMPLE"
+                [[ -n "$NUM" ]] && TSAMPLE=$NUM ;;
+            15) sample=0 ;;   # p = this track in full, from the spot where mpv stored the position
+            16) # g = go to track number; that track starts (empty input = stay)
+                printf '\033[H\033[J'
+                _ask_number "Go to track" 1 "$total" $(( CURRENT + 1 ))
+                [[ -n "$NUM" ]] && CURRENT=$(( NUM - 1 )) ;;
+            *)  break ;;
+        esac
+    done
+    rm -f "$conf"
+    stty susp undef 2>/dev/null </dev/tty
+    printf '\033[?25l'
+}
+
+# =============================================================
 # === DRAWING ===
 # =============================================================
 
@@ -688,7 +805,7 @@ _handle_key() {
         c|C)      CENTER=$(( 1 - CENTER )); _draw_page ;;
         s|S)      _set_interval; _redraw ;;
         2|u|U)    _refresh; _redraw ;;
-        p|P)      _play_current; _redraw ;;
+        p|P)      if (( TSAMPLE > 0 )); then _play_samples; else _play_current; fi; _redraw ;;
         g|G)      _goto_track; _redraw ;;
         f|F)      _add_to_playlist; _redraw ;;
         v|V)      _view_playlist; _redraw ;;
@@ -704,9 +821,11 @@ _usage() {
     cat <<USAGE
 LVP v${VERSION} - List Viewer Player
 
-Usage: lvp [-p "phrase"] [DIR]
+Usage: lvp [-p "phrase"] [-s [sec]] [DIR]
 
   -p PHRASE   only files whose name contains the phrase (case-insensitive)
+  -s [SEC]    sample mode: "p" plays only the first SEC seconds (default 15)
+              of every track, then goes on to the next one (in mpv: s = length, g = go to, p = full)
   -h          show this help
 
 Examples:
@@ -714,8 +833,33 @@ Examples:
   lvp /path/to/dir     specified directory
   lvp -p book          only files with "book" in the name
   lvp -p book /path    same, in the specified directory
+  lvp -s               15-second samples
+  lvp -s 30 /path      30-second samples in /path
 USAGE
 }
+
+# -s / --sample [SEC] has an OPTIONAL argument, which getopts cannot handle, so it
+# is taken out of the argument list here (the value of -p stays untouched)
+_rest=()
+while (( $# )); do
+    case "$1" in
+        -s|--sample)
+            TSAMPLE=15
+            if [[ "$2" =~ ^[0-9]{1,5}$ ]]; then TSAMPLE=$((10#$2)); shift; fi
+            if (( TSAMPLE < 1 || TSAMPLE > 3600 )); then
+                echo -e "${Y}Error: -s needs 1-3600 seconds${R}"; exit 1
+            fi
+            ;;
+        -p)
+            _rest+=("$1")
+            if (( $# > 1 )); then _rest+=("$2"); shift; fi
+            ;;
+        --) _rest+=("$@"); break ;;
+        *)  _rest+=("$1") ;;
+    esac
+    shift
+done
+set -- "${_rest[@]}"
 
 while getopts ":p:h" opt; do
     case "$opt" in
@@ -745,6 +889,9 @@ if (( ${#ALL_FILES[@]} == 0 )); then
     exit 1
 fi
 
+PLAY_HELP="Play track in mpv"
+(( TSAMPLE > 0 )) && PLAY_HELP="Play ${TSAMPLE}s samples (n/b)"
+
 # --- start screen: key help, fits any window width ---
 _term_size
 _sep() { printf "${C}%s${R}\n" "$(printf '%*s' $((TERM_W - 1)) '' | tr ' ' '_')"; }
@@ -757,7 +904,8 @@ echo -e "${C}LVP v${VERSION} | LIST VIEWER PLAYER${R}"
 _sep
 _hl "f"      "Add to ${PL_NAME}.m3u8"
 _hl "v"      "View playlist"
-_hl "p"      "Play track in mpv"
+_hl "p"      "$PLAY_HELP"
+(( TSAMPLE > 0 )) && _hl "in mpv" "s=len g=go p=full"
 _hl "n / b"  "Next / Back (6 / 4)"
 _hl "SPACE"  "Pause / Resume (5)"
 _hl "t"      "+2 sec to interval"
@@ -778,6 +926,7 @@ if [[ -n "$PHRASE" ]]; then
 else
     echo -e "${G}📂 Files:${R} ${#ALL_FILES[@]}"
 fi
+(( TSAMPLE > 0 )) && echo -e "${G}Sample:${R} ${Y}${TSAMPLE} s per track${R}"
 _ask_interval
 
 _calc_duration
