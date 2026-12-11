@@ -1,0 +1,735 @@
+#!/bin/bash
+# Activate the Wilga virtual environment
+WILGA_ENV="${WILGA_ENV:-$HOME/wilga-env}"
+source "$WILGA_ENV/bin/activate" 2>/dev/null
+
+# ========================================================================
+# UCZ v9.1 - Wilga Edition + Wake Lock Support + Real-time Record
+#
+# v8.1: fixed "q" hanging in live mode on systems where sox does not die
+#       from SIGPIPE (sox-ng on Ubuntu 26.04 reports "Broken pipe" but exits
+#       with code 0, so the producer kept synthesizing after mpv quit).
+#       The producer is now stopped explicitly as soon as mpv exits.
+# ========================================================================
+
+WORKDIR=""
+ERR_LOG="/tmp/ucz_wilga_err.log"
+LAST_VOICE_FILE="$HOME/.ucz_wilga_last"
+WAKELOCK_FILE="/tmp/ucz_wakelock.pid"
+
+# Wilga always outputs 24 kHz mono
+SAMPLE_RATE=24000
+
+# Speech settings
+LANG_CODE="en"           # pl | en
+VOICE_NAME="james"       # empty = default voice of the language
+SPEED="1.0"              # 1.0 as predicted, larger is faster
+PITCH_SHIFT="-0.07"      # added to log F0 (0.058 is about a semitone)
+PITCH_RANGE="0.8"        # scales pitch movement (1.0 as predicted)
+SENTENCE_GAP="0.5"       # silence between sentences in seconds
+THREADS=""               # CPU threads for ONNX Runtime (empty = all)
+MODEL_DIR=""             # local model folder (model.onnx + config.json)
+CHUNK_CHARS=1200         # text is synthesized in chunks of about this size
+
+RECORD_MODE=false
+REALTIME=false           # Throttle recording to a fraction of real-time speed (less heat)
+REALTIME_PCT=100         # Throttle level in percent of real-time (100 = 1:1)
+OUTPUT_FILE=""
+
+PROD_PID=""              # PID of the live-mode audio producer
+PROD_FD=""               # file descriptor mpv reads the producer output from
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+CYAN='\033[0;36m'
+YELLOW='\033[1;33m'
+NC='\033[0m'
+
+# --- WAKE LOCK MANAGEMENT ---
+acquire_wakelock() {
+    if [ -n "$TERMUX_VERSION" ]; then
+        if command -v termux-wake-lock &> /dev/null; then
+            termux-wake-lock
+            echo $$ > "$WAKELOCK_FILE"
+            echo -e "${GREEN}🔒 Wake lock enabled (Termux)${NC}"
+            return 0
+        else
+            echo -e "${YELLOW}⚠️  termux-wake-lock not available${NC}"
+            return 1
+        fi
+    else
+        # systemd-inhibit only works when systemd is actually running
+        # (it is not inside proot), so check for that as well.
+        if command -v systemd-inhibit &> /dev/null && [ -d /run/systemd/system ]; then
+            systemd-inhibit --what=sleep:idle --who="UCZ TTS" --why="Recording/Playback audio" \
+                sleep infinity &
+            local inhibit_pid=$!
+            echo "$inhibit_pid" > "$WAKELOCK_FILE"
+            echo -e "${GREEN}🔒 Wake lock enabled (systemd-inhibit, PID: $inhibit_pid)${NC}"
+            return 0
+        elif command -v caffeine &> /dev/null; then
+            caffeine &
+            local caffeine_pid=$!
+            echo "$caffeine_pid" > "$WAKELOCK_FILE"
+            echo -e "${GREEN}🔒 Wake lock enabled (caffeine, PID: $caffeine_pid)${NC}"
+            return 0
+        elif command -v gnome-session-inhibit &> /dev/null; then
+            gnome-session-inhibit --inhibit suspend:idle --reason "UCZ TTS recording" \
+                sleep infinity &
+            local inhibit_pid=$!
+            echo "$inhibit_pid" > "$WAKELOCK_FILE"
+            echo -e "${GREEN}🔒 Wake lock enabled (gnome-session-inhibit, PID: $inhibit_pid)${NC}"
+            return 0
+        else
+            echo -e "${YELLOW}⚠️  No wake lock tool${NC}"
+            return 1
+        fi
+    fi
+}
+
+release_wakelock() {
+    if [ ! -f "$WAKELOCK_FILE" ]; then
+        return 0
+    fi
+
+    if [ -n "$TERMUX_VERSION" ]; then
+        if command -v termux-wake-unlock &> /dev/null; then
+            termux-wake-unlock
+            echo -e "${CYAN}🔓 Wake lock released (Termux)${NC}"
+        fi
+    else
+        local wakelock_pid
+        wakelock_pid=$(cat "$WAKELOCK_FILE" 2>/dev/null)
+        if [ -n "$wakelock_pid" ]; then
+            if kill -0 "$wakelock_pid" 2>/dev/null; then
+                kill "$wakelock_pid" 2>/dev/null
+                echo -e "${CYAN}🔓 Wake lock released (PID: $wakelock_pid)${NC}"
+            fi
+        fi
+    fi
+
+    rm -f "$WAKELOCK_FILE"
+}
+
+# --- STOP THE LIVE PRODUCER ---
+# Sets the stop flag, ends the producer subshell and any wilga/sox it is
+# running. Safe to call more than once.
+stop_producer() {
+    if [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ]; then
+        touch "$WORKDIR/stop"
+    fi
+    if [ -n "$PROD_PID" ]; then
+        kill -TERM "$PROD_PID" 2>/dev/null
+        PROD_PID=""
+    fi
+    if [ -n "$WORKDIR" ]; then
+        pkill -TERM -f "$WORKDIR/chunk_" 2>/dev/null
+    fi
+    return 0
+}
+
+cleanup() {
+    stop_producer
+    release_wakelock
+    if [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ]; then
+        pkill -f "$WORKDIR/" 2>/dev/null
+        rm -rf "$WORKDIR"
+    fi
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# --- CHARACTER POSTPROCESSING (from v4.2) ---
+clean_text() {
+    sed 's/â€œ/"/g; s/â€/"/g; s/â€™/'\''/g; s/€œ/"/g; s/€/"/g; s/™/'\''/g' | \
+    tr -d '\000-\010\013\014\016-\037'
+}
+
+# --- TEXT CHUNKING ---
+# Wilga writes a WAV file only after the whole text is synthesized, so the
+# text is split into chunks at sentence boundaries. The first chunk is small
+# so playback starts quickly. Prints the number of chunks created.
+# Args: <input text> <output dir> <chunk size in characters>
+chunk_text() {
+    python3 - "$1" "$2" "$3" <<'PY'
+import re
+import sys
+
+src, outdir, limit = sys.argv[1], sys.argv[2], int(sys.argv[3])
+first_limit = min(limit, 300)
+
+text = open(src, encoding="utf-8", errors="replace").read()
+paras = [re.sub(r"\s+", " ", p).strip() for p in re.split(r"\n\s*\n", text)]
+paras = [p for p in paras if p]
+
+chunks = []
+cur = ""
+
+
+def current_limit():
+    return first_limit if not chunks else limit
+
+
+def hard_split(s, n):
+    while len(s) > n:
+        k = s.rfind(" ", 0, n)
+        if k <= 0:
+            k = n
+        yield s[:k]
+        s = s[k:].lstrip()
+    if s:
+        yield s
+
+
+def push(piece, sep):
+    global cur
+    if cur and len(cur) + len(sep) + len(piece) > current_limit():
+        chunks.append(cur)
+        cur = ""
+    cur = piece if not cur else cur + sep + piece
+
+
+for para in paras:
+    sentences = re.split(r"(?<=[.!?…])\s+", para)
+    new_para = True
+    for sentence in sentences:
+        for piece in hard_split(sentence, limit):
+            push(piece, "\n\n" if new_para else " ")
+            new_para = False
+
+if cur:
+    chunks.append(cur)
+
+for i, chunk in enumerate(chunks, 1):
+    with open("%s/chunk_%05d.txt" % (outdir, i), "w", encoding="utf-8") as f:
+        f.write(chunk + "\n")
+
+print(len(chunks))
+PY
+}
+
+# --- LAST VOICE (language|voice) ---
+# Saved only after Wilga synthesized a chunk with it, so a broken pair
+# (e.g. pl + an English voice) is never remembered.
+save_last_voice() {
+    echo "${LANG_CODE}|${VOICE_NAME}" > "$LAST_VOICE_FILE"
+}
+
+load_last_voice() {
+    if [ -f "$LAST_VOICE_FILE" ]; then
+        IFS='|' read -r LANG_CODE VOICE_NAME < "$LAST_VOICE_FILE"
+        echo -e "${CYAN}🔄 Using last voice: ${LANG_CODE}${VOICE_NAME:+ / $VOICE_NAME}${NC}"
+    fi
+}
+
+# --- LIVE MODE PROGRESS ---
+# The chunk counter is shown inside mpv's own status line (redrawn in place),
+# so it never jumps around the screen. The producer writes the number of
+# finished chunks to a file; a tiny Lua script inside mpv reads it.
+write_progress_script() {
+    local lua="$1"
+    cat > "$lua" <<'LUA'
+local pfile = "PROGRESS_FILE"
+local total = TOTAL_CHUNKS
+local function update()
+    local n = 0
+    local h = io.open(pfile, "r")
+    if h then
+        n = tonumber(h:read("*l")) or 0
+        h:close()
+    end
+    local cache = math.floor(mp.get_property_number("demuxer-cache-duration") or 0)
+    mp.set_property("options/term-status-msg",
+        string.format("${time-pos} / ${duration} (${percent-pos}%%)\nChunks %d/%d | Cache: %ds", n, total, cache))
+end
+mp.add_periodic_timer(1, update)
+update()
+LUA
+    sed -i "s|PROGRESS_FILE|$WORKDIR/progress|; s|TOTAL_CHUNKS|$CHUNK_COUNT|" "$lua"
+}
+
+# --- AUDIO PRODUCER ---
+# Synthesizes the chunks one by one with Wilga and writes raw 16-bit mono PCM
+# to stdout. Honors the pause flag between chunks and the stop flag, which
+# the main process sets as soon as the player has exited.
+produce_audio() {
+    local f wav n=0 saved=false
+    for f in "$WORKDIR"/chunk_*.txt; do
+        [ -f "$WORKDIR/stop" ] && return 0
+        while [ -f "$PAUSE_FLAG" ]; do
+            [ -f "$WORKDIR/stop" ] && return 0
+            sleep 0.3
+        done
+        wav="${f%.txt}.wav"
+        if ! wilga "${WILGA_ARGS[@]}" -f "$f" -o "$wav" >/dev/null 2>>"$ERR_LOG"; then
+            # A synthesis killed because of "quit" is not a real failure
+            [ -f "$WORKDIR/stop" ] && return 0
+            touch "$WORKDIR/failed"
+            return 1
+        fi
+        if [ "$saved" = false ]; then
+            save_last_voice
+            saved=true
+        fi
+        # Convert to raw PCM and add the sentence gap after the chunk
+        if ! sox "$wav" -t raw -r "$SAMPLE_RATE" -b 16 -e signed-integer -c 1 - \
+                pad 0 "$SENTENCE_GAP" 2>>"$ERR_LOG"; then
+            # Player closed the pipe (or sox was killed): stop quietly
+            return 0
+        fi
+        [ -f "$WORKDIR/stop" ] && return 0
+        rm -f "$f" "$wav"
+        n=$((n + 1))
+        echo "$n" > "$WORKDIR/progress"
+    done
+}
+
+# --- REAL-TIME THROTTLE (used by -nr) ---
+# Limits the raw PCM stream to REALTIME_PCT percent of playback speed so
+# Wilga does not run at 100% CPU. Passes data through untouched when
+# REALTIME is false.
+throttle() {
+    if [ "$REALTIME" = true ]; then
+        # 16-bit mono = 2 bytes per sample
+        pv -q -N "ucz_$$" -L "$((SAMPLE_RATE * 2 * REALTIME_PCT / 100))"
+    else
+        cat
+    fi
+}
+
+_create_input_conf() {
+    local conf="$1"
+    cat > "$conf" <<'EOF'
+SPACE cycle pause
+, seek -10 relative+keyframes
+. seek +10 relative+keyframes
+LEFT seek -20 relative+keyframes
+RIGHT seek +20 relative+keyframes
+UP seek +120 relative+keyframes
+DOWN seek -120 relative+keyframes
+HOME seek 0 absolute
+r seek 0 absolute
+4 add volume -5
+6 add volume +5
+o show-text "Buffer: ${demuxer-cache-duration}s cached" 5000
+ENTER ignore
+KP_ENTER ignore
+q quit
+EOF
+}
+
+list_voices() {
+    echo -e "${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo -e "${CYAN}🎤 Wilga voices${NC}"
+    echo -e "${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    wilga --list-voices
+    echo -e "${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo -e "${YELLOW}Use: ucz file.txt -l pl|en -v VOICE${NC}"
+    echo -e "${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+}
+
+main() {
+    if [ "$1" == "k" ] || [ "$1" == "-k" ] || [ "$1" == "--kill" ] || [ "$1" == "kill" ]; then
+        echo -e "${RED}🛑 KILL SWITCH ACTIVATED${NC}"
+        release_wakelock
+        if pgrep -f "ucz_wilga_" > /dev/null; then
+            pkill -9 -f "ucz_wilga_"
+            echo -e "${YELLOW}  ✓ Wilga processes stopped${NC}"
+        fi
+        if pgrep -f "mpv.*demuxer" > /dev/null; then
+            pkill -9 -f "mpv.*demuxer"
+            echo -e "${YELLOW}  ✓ MPV processes stopped${NC}"
+        fi
+        if pgrep -f "sox.*raw" > /dev/null; then
+            pkill -9 -f "sox.*raw"
+            echo -e "${YELLOW}  ✓ SOX processes stopped${NC}"
+        fi
+        if pgrep -x "pv" > /dev/null; then
+            pkill -9 -x "pv"
+            echo -e "${YELLOW}  ✓ PV processes stopped${NC}"
+        fi
+        rm -rf /tmp/ucz_wilga_*/ 2>/dev/null
+        echo -e "${GREEN}✅ All TTS processes stopped${NC}"
+        exit 0
+    fi
+
+    if [ -z "$1" ]; then
+        echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+        echo -e "${YELLOW}🎙️  UCZ v9.1 - Universal TTS Reader (Wilga + Wake Lock + Real-time Record)${NC}"
+        echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+        echo -e "${GREEN}Usage:${NC}"
+        echo -e "  ${YELLOW}ucz file.txt${NC}                              # Read aloud (live)"
+        echo -e "  ${YELLOW}ucz file.epub -r${NC}                          # Record to WAV (auto name)"
+        echo -e "  ${YELLOW}ucz file.pdf -r audiobook.wav${NC}             # Record with custom name"
+        echo -e "  ${YELLOW}ucz file.epub -nr${NC}                         # Record at 1:1 speed (cooler phone)"
+        echo -e "  ${YELLOW}ucz file.epub -nr audiobook.wav${NC}           # Real-time record with custom name"
+        echo -e "  ${YELLOW}ucz file.epub -nr 75${NC}                      # Throttle to 75% of real-time (cooler, slower)"
+        echo -e "  ${YELLOW}ucz file.epub -nr 75 audiobook.wav${NC}        # Throttle level + custom name"
+        echo -e "  ${YELLOW}ucz file.txt -l en${NC}                        # English language"
+        echo -e "  ${YELLOW}ucz file.txt -l pl -v NAME${NC}                # Choose a voice"
+        echo -e "  ${YELLOW}ucz file.txt -sd 1.3${NC}                      # Faster speech"
+        echo -e "  ${YELLOW}ucz file.txt -p 0.058 -pr 1.2${NC}             # Pitch shift / pitch range"
+        echo -e "  ${YELLOW}ucz file.txt -ss 1.2${NC}                      # Longer pauses between sentences"
+        echo -e "  ${YELLOW}ucz file.txt -t 2${NC}                         # Limit CPU threads"
+        echo -e "  ${YELLOW}ucz -lv${NC}                                   # List available voices"
+        echo -e "  ${YELLOW}ucz kill${NC}                                  # Stop all TTS processes"
+        echo ""
+        echo -e "${GREEN}Supported formats:${NC} TXT, EPUB, MOBI, AZW3, PDF, DJVU"
+        echo ""
+        echo -e "${GREEN}Voice parameters:${NC}"
+        echo -e "  ${CYAN}-l${NC}  <pl|en>   Language (the last used one is remembered)"
+        echo -e "  ${CYAN}-v${NC}  <name>    Voice name (see ucz -lv; the last used one is remembered)"
+        echo -e "  ${CYAN}-sd${NC} <value>   Speed (default: $SPEED, larger is faster)"
+        echo -e "  ${CYAN}-p${NC}  <value>   Pitch shift (default: $PITCH_SHIFT; 0.058 is about a semitone)"
+        echo -e "  ${CYAN}-pr${NC} <value>   Pitch range (default: $PITCH_RANGE; 1.0 as predicted)"
+        echo -e "  ${CYAN}-ss${NC} <value>   Sentence gap - pauses (seconds, default: $SENTENCE_GAP)"
+        echo -e "  ${CYAN}-t${NC}  <number>  CPU threads for ONNX Runtime (default: all)"
+        echo -e "  ${CYAN}-md${NC} <dir>     Local model folder (model.onnx + config.json)"
+        echo -e "  ${CYAN}-cc${NC} <number>  Chunk size in characters (default: $CHUNK_CHARS)"
+        echo ""
+        echo -e "${GREEN}Recording modes:${NC}"
+        echo -e "  ${CYAN}-r${NC}  [name]     Record at full speed"
+        echo -e "  ${CYAN}-nr${NC} [pct] [name]  Record throttled to pct% of real-time (default 100 = 1:1, needs 'pv')"
+        echo -e "  ${CYAN}f${NC}  (key, during -nr) Toggle full speed on/off"
+        echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+        exit 0
+    fi
+
+    if [ "$1" == "-lv" ]; then
+        list_voices
+        exit 0
+    fi
+
+    INPUT_FILE="$1"
+    shift
+
+    load_last_voice
+
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -l) shift; LANG_CODE="$1"; shift ;;
+            -v) shift; VOICE_NAME="$1"; shift ;;
+            -sd|--speed) shift; SPEED="$1"; shift ;;
+            -p) shift; PITCH_SHIFT="$1"; shift ;;
+            -pr) shift; PITCH_RANGE="$1"; shift ;;
+            -ss) shift; SENTENCE_GAP="$1"; shift ;;
+            -t) shift; THREADS="$1"; shift ;;
+            -md) shift; MODEL_DIR="$1"; shift ;;
+            -cc) shift; CHUNK_CHARS="$1"; shift ;;
+            -r)
+                shift
+                RECORD_MODE=true
+                if [ -n "$1" ] && [[ ! "$1" =~ ^- ]]; then
+                    OUTPUT_FILE="$1"
+                    shift
+                else
+                    OUTPUT_FILE=""
+                fi
+                ;;
+            -nr)
+                shift
+                RECORD_MODE=true
+                REALTIME=true
+                # Optional throttle level in percent (digits only), e.g. -nr 75
+                if [[ "$1" =~ ^[0-9]+$ ]]; then
+                    REALTIME_PCT="$1"
+                    shift
+                fi
+                if [ -n "$1" ] && [[ ! "$1" =~ ^- ]]; then
+                    OUTPUT_FILE="$1"
+                    shift
+                else
+                    OUTPUT_FILE=""
+                fi
+                ;;
+            *) echo -e "${YELLOW}⚠️  Ignoring unknown option: $1${NC}"; shift ;;
+        esac
+    done
+
+    if [ "$LANG_CODE" != "pl" ] && [ "$LANG_CODE" != "en" ]; then
+        echo -e "${RED}❌ ERROR: Language must be 'pl' or 'en' (got: ${LANG_CODE})${NC}"
+        exit 1
+    fi
+
+    if [ ! -f "$INPUT_FILE" ]; then
+        echo -e "${RED}❌ ERROR: File not found: ${INPUT_FILE}${NC}"
+        exit 1
+    fi
+
+    # Throttle level must be a positive number, otherwise use 1:1
+    if [ "$REALTIME" = true ] && [ "$REALTIME_PCT" -lt 1 ]; then
+        echo -e "${YELLOW}⚠️  Invalid -nr percentage, using 100${NC}"
+        REALTIME_PCT=100
+    fi
+
+    # Wilga arguments shared by every chunk
+    WILGA_ARGS=(-l "$LANG_CODE" --speed "$SPEED" --sentence-gap "$SENTENCE_GAP")
+    [ -n "$VOICE_NAME" ]  && WILGA_ARGS+=(-v "$VOICE_NAME")
+    [ -n "$PITCH_SHIFT" ] && WILGA_ARGS+=(--pitch-shift "$PITCH_SHIFT")
+    [ -n "$PITCH_RANGE" ] && WILGA_ARGS+=(--pitch-range "$PITCH_RANGE")
+    [ -n "$THREADS" ]     && WILGA_ARGS+=(--threads "$THREADS")
+    [ -n "$MODEL_DIR" ]   && WILGA_ARGS+=(--model-dir "$MODEL_DIR")
+
+    local voice_label="${VOICE_NAME:-default}"
+    echo -e "${GREEN}✓ Wilga: language=${LANG_CODE}, voice=${voice_label}${NC}"
+    echo -e "${CYAN}🎛️  Parameters: Speed=${SPEED}, Gap=${SENTENCE_GAP}${PITCH_SHIFT:+, Pitch=$PITCH_SHIFT}${PITCH_RANGE:+, Range=$PITCH_RANGE}${THREADS:+, Threads=$THREADS}${NC}"
+
+    if [ "$RECORD_MODE" = true ] && [ "$REALTIME" = true ]; then
+        echo -e "${CYAN}🐢 Real-time mode: throttled to ${REALTIME_PCT}% of real-time speed (lower CPU load)${NC}"
+    fi
+
+    if [ "$RECORD_MODE" = true ] && [ -z "$OUTPUT_FILE" ]; then
+        local base_name="${INPUT_FILE%.*}"
+        OUTPUT_FILE="${base_name}_${LANG_CODE}_${voice_label}.wav"
+        echo -e "${YELLOW}📝 Auto filename: ${OUTPUT_FILE}${NC}"
+    fi
+
+    acquire_wakelock
+
+    WORKDIR=$(mktemp -d /tmp/ucz_wilga_XXXXXX)
+    PAUSE_FLAG="$WORKDIR/paused"
+    TMP_TEXT="$WORKDIR/source.txt"
+    : > "$ERR_LOG"
+
+    echo -e "${CYAN}📖 File: $(basename "$INPUT_FILE")${NC}"
+
+    case "${INPUT_FILE,,}" in
+        *.azw3|*.epub|*.mobi)
+            echo -e "${CYAN}🚀 Extracting text via Calibre...${NC}"
+            ebook-convert "$INPUT_FILE" "$TMP_TEXT" \
+                --input-encoding utf-8 \
+                --txt-output-formatting plain \
+                --max-line-length 0 \
+                --enable-heuristics >/dev/null 2>&1
+            ;;
+        *.pdf)
+            echo -e "${RED}📕 Extracting text via pdftotext...${NC}"
+            pdftotext -layout -nopgbrk "$INPUT_FILE" "$TMP_TEXT" 2>/dev/null
+            ;;
+        *.djvu|*.djv)
+            echo -e "${GREEN}📗 Extracting text via djvutxt...${NC}"
+            djvutxt "$INPUT_FILE" "$TMP_TEXT" 2>/dev/null
+            ;;
+        *)
+            cat "$INPUT_FILE" > "$TMP_TEXT"
+            ;;
+    esac
+
+    if [ ! -s "$TMP_TEXT" ]; then
+        echo -e "${RED}❌ Error: Failed to extract text.${NC}"
+        exit 1
+    fi
+
+    clean_text < "$TMP_TEXT" > "$WORKDIR/clean.txt"
+    CHUNK_COUNT=$(chunk_text "$WORKDIR/clean.txt" "$WORKDIR" "$CHUNK_CHARS")
+    rm -f "$TMP_TEXT" "$WORKDIR/clean.txt"
+
+    if [ -z "$CHUNK_COUNT" ] || [ "$CHUNK_COUNT" -lt 1 ]; then
+        echo -e "${RED}❌ Error: No text to read.${NC}"
+        exit 1
+    fi
+    echo -e "${CYAN}🧩 Text split into ${CHUNK_COUNT} chunks${NC}"
+
+    if [ "$RECORD_MODE" = true ]; then
+        echo -e "${YELLOW}🎙️  RECORDING TO: ${OUTPUT_FILE}${NC}"
+        echo -e "${CYAN}  SPACE / p : Pause / Resume${NC}"
+        if [ "$REALTIME" = true ]; then
+            echo -e "${CYAN}  f         : Full speed on/off${NC}"
+        fi
+        echo -e "${GREEN}⚡ TTS START: Wilga [${LANG_CODE} / ${voice_label}]${NC}"
+
+        local start_time=$(date +%s)
+
+        # Producer (Wilga) -> throttle (pass-through unless -nr) -> sox -> WAV
+        produce_audio | \
+        throttle | \
+        sox -t raw -r "$SAMPLE_RATE" -b 16 -e signed-integer -c 1 - "$OUTPUT_FILE" 2>/tmp/sox_err_ucz &
+        local pipeline_pid=$!
+
+        # Background timer
+        (
+            while kill -0 $pipeline_pid 2>/dev/null; do
+                elapsed=$(($(date +%s) - start_time))
+                left=$(ls "$WORKDIR"/chunk_*.txt 2>/dev/null | wc -l)
+                done_n=$((CHUNK_COUNT - left))
+                pct10=$((done_n * 1000 / CHUNK_COUNT))
+                # -r has no limit (FULL); -nr shows its percentage, FULL after the f key
+                if [ "$REALTIME" != true ] || [ -f "$WORKDIR/fullspeed" ]; then
+                    mode_txt="FULL"; mode_col="$RED"
+                else
+                    mode_txt="$REALTIME_PCT"; mode_col="$YELLOW"
+                fi
+                time_txt=$(printf "%02d:%02d:%02d" $((elapsed/3600)) $(((elapsed%3600)/60)) $((elapsed%60)))
+                pct_txt="$((pct10/10)).$((pct10%10))%"
+                cols=$(stty size 2>/dev/null </dev/tty | cut -d' ' -f2)
+                [ -z "$cols" ] && cols=80
+                # Pick the longest variant that fits in one terminal row;
+                # a wrapped line would make every refresh print a new row.
+                head_txt="REC $time_txt | Chunks $done_n/$CHUNK_COUNT [$pct_txt]"
+                if [ $((${#head_txt} + 1 + ${#mode_txt})) -ge "$cols" ]; then
+                    head_txt="$time_txt | Chunks $done_n/$CHUNK_COUNT [$pct_txt]"
+                fi
+                if [ $((${#head_txt} + 1 + ${#mode_txt})) -ge "$cols" ]; then
+                    head_txt="$time_txt $done_n/$CHUNK_COUNT [$pct_txt]"
+                fi
+                printf "\r\033[K${CYAN}%s ${mode_col}%s${NC}" "$head_txt" "$mode_txt"
+                sleep 1
+            done
+        ) &
+        local timer_pid=$!
+
+        # Keyboard pause handler
+        (
+            stty -icanon -echo min 1 time 0 </dev/tty
+            while kill -0 $pipeline_pid 2>/dev/null; do
+                char=$(dd bs=1 count=1 2>/dev/null </dev/tty)
+                if [ "$char" = " " ] || [ "$char" = "p" ] || [ "$char" = "P" ]; then
+                    if [ ! -f "$PAUSE_FLAG" ]; then
+                        # Stop the running synthesis and hold the next chunk
+                        touch "$PAUSE_FLAG"
+                        pkill -STOP -f "$WORKDIR/chunk_" 2>/dev/null
+                        printf "\r\033[K${YELLOW}⏸  Paused${NC}\n" >/dev/tty
+                    else
+                        pkill -CONT -f "$WORKDIR/chunk_" 2>/dev/null
+                        rm -f "$PAUSE_FLAG"
+                        printf "\r\033[K${GREEN}▶  Resumed${NC}\n" >/dev/tty
+                    fi
+                elif [ "$REALTIME" = true ] && { [ "$char" = "f" ] || [ "$char" = "F" ]; }; then
+                    # Toggle the pv rate limit of the running pipeline
+                    local pv_pid new_rate
+                    pv_pid=$(pgrep -f "pv .*-N ucz_$$" | head -1)
+                    if [ -z "$pv_pid" ]; then
+                        printf "\r\033[K${RED}⚠️  pv not found${NC}\n" >/dev/tty
+                    elif [ ! -f "$WORKDIR/fullspeed" ]; then
+                        if pv -R "$pv_pid" -L 1000000000 >/dev/null 2>&1; then
+                            touch "$WORKDIR/fullspeed"
+                            printf "\r\033[K${RED}⚡ Full speed${NC}\n" >/dev/tty
+                        else
+                            printf "\r\033[K${RED}⚠️  pv -R failed${NC}\n" >/dev/tty
+                        fi
+                    else
+                        new_rate=$((SAMPLE_RATE * 2 * REALTIME_PCT / 100))
+                        if pv -R "$pv_pid" -L "$new_rate" >/dev/null 2>&1; then
+                            rm -f "$WORKDIR/fullspeed"
+                            printf "\r\033[K${CYAN}🐢 Throttled ${REALTIME_PCT}%%${NC}\n" >/dev/tty
+                        else
+                            printf "\r\033[K${RED}⚠️  pv -R failed${NC}\n" >/dev/tty
+                        fi
+                    fi
+                fi
+            done
+            stty sane </dev/tty
+        ) &
+        local kbd_pid=$!
+
+        wait $pipeline_pid
+        local exit_code=$?
+        kill $kbd_pid 2>/dev/null
+        wait $kbd_pid 2>/dev/null
+        kill $timer_pid 2>/dev/null
+        wait $timer_pid 2>/dev/null
+        rm -f "$PAUSE_FLAG"
+
+        local end_time=$(date +%s)
+        local elapsed=$((end_time - start_time))
+
+        echo ""
+
+        if [ -f "$WORKDIR/failed" ]; then
+            echo -e "${RED}❌ Wilga failed. Last log lines:${NC}"
+            tail -n 5 "$ERR_LOG"
+            exit 1
+        fi
+
+        if [ $exit_code -eq 0 ] && [ -f "$OUTPUT_FILE" ]; then
+            local wav_size=$(du -h "$OUTPUT_FILE" | cut -f1)
+            echo -e "${GREEN}✅ Recording complete${NC}"
+            echo -e "${YELLOW}💿 File: $OUTPUT_FILE (${wav_size})${NC}"
+
+            local wav_duration=$(soxi -D "$OUTPUT_FILE" 2>/dev/null)
+            if [ -n "$wav_duration" ]; then
+                local minutes=$(LC_NUMERIC=C awk "BEGIN {printf \"%.1f\", $wav_duration / 60}")
+                echo -e "${YELLOW}⏱️  Audio length: ${minutes} min (${wav_duration}s)${NC}"
+
+                if [ $elapsed -gt 0 ]; then
+                    local rtf=$(LC_NUMERIC=C awk "BEGIN {printf \"%.4f\", $wav_duration / $elapsed}")
+                    echo ""
+                    echo -e "${CYAN}┌────────────────────────────────────────┐${NC}"
+                    echo -e "${CYAN}📊 Real-time factor: ${rtf}x${NC}"
+
+                    local rtf_greater_1=$(LC_NUMERIC=C awk -v r="$rtf" 'BEGIN {if (r > 1) print 1; else print 0}')
+                    local rtf_less_1=$(LC_NUMERIC=C awk -v r="$rtf" 'BEGIN {if (r < 1) print 1; else print 0}')
+
+                    if [ "$rtf_greater_1" -eq 1 ]; then
+                        local percent=$(LC_NUMERIC=C awk -v r="$rtf" 'BEGIN {printf "%.0f", (r - 1) * 100}')
+                        echo -e "${GREEN}   ⚡ Recording ${percent}% faster than real-time${NC}"
+                        local example_hours=10
+                        local example_result=$(LC_NUMERIC=C awk -v h="$example_hours" -v r="$rtf" 'BEGIN {printf "%.1f", h / r}')
+                        echo -e "${YELLOW}   💡 Example: ${example_hours}h audio = ~${example_result}h recording time${NC}"
+                    elif [ "$rtf_less_1" -eq 1 ]; then
+                        local percent=$(LC_NUMERIC=C awk -v r="$rtf" 'BEGIN {printf "%.0f", (1 - r) * 100}')
+                        echo -e "${YELLOW}   ⏳ Recording ${percent}% slower than real-time${NC}"
+                        local example_hours=10
+                        local example_result=$(LC_NUMERIC=C awk -v h="$example_hours" -v r="$rtf" 'BEGIN {printf "%.1f", h / r}')
+                        echo -e "${YELLOW}   💡 Example: ${example_hours}h audio = ~${example_result}h recording time${NC}"
+                    else
+                        echo -e "${CYAN}   ⏱️  Recording at real-time speed${NC}"
+                    fi
+                    echo -e "${CYAN}└────────────────────────────────────────┘${NC}"
+                fi
+            fi
+        else
+            echo -e "${RED}❌ Recording error (code: $exit_code)${NC}"
+        fi
+
+    else
+        # Live playback mode
+        local input_conf="$WORKDIR/input.conf"
+        _create_input_conf "$input_conf"
+
+        echo -e "${CYAN}  , / .   : -10 / +10 sec${NC}"
+        echo -e "${CYAN}  ← / →   : -20 / +20 sec${NC}"
+        echo -e "${CYAN}  ↑ / ↓   : +120 / -120 sec${NC}"
+        echo -e "${CYAN}  r/HOME  : Restart${NC}"
+        echo -e "${CYAN}  SPACE   : Pause / Resume${NC}"
+        echo -e "${CYAN}  4 / 6   : Vol Down / Up${NC}"
+        echo -e "${CYAN}  o       : Buffer status${NC}"
+        echo -e "${CYAN}  q       : Quit${NC}"
+
+        echo -e "${GREEN}⚡ TTS START: Wilga [${LANG_CODE} / ${voice_label}]${NC}"
+        write_progress_script "$WORKDIR/progress.lua"
+        echo 0 > "$WORKDIR/progress"
+
+        # The producer runs as a separate process whose PID we know, so it can
+        # be stopped explicitly when mpv exits. A plain "producer | mpv" pipe
+        # relies on SIGPIPE, which sox-ng (Ubuntu 26.04) does not die from.
+        exec {PROD_FD}< <(produce_audio)
+        PROD_PID=$!
+
+        mpv --no-video --vo=null \
+            --msg-level=all=error,statusline=status \
+            --no-input-default-bindings \
+            --input-conf="$input_conf" \
+            --force-seekable=yes \
+            --cache=yes --cache-secs=300 \
+            --demuxer=rawaudio --demuxer-rawaudio-rate=$SAMPLE_RATE \
+            --demuxer-rawaudio-channels=1 --demuxer-rawaudio-format=s16le \
+            --script="$WORKDIR/progress.lua" \
+            - <&"$PROD_FD"
+
+        # mpv has exited (quit or end of audio): stop the producer and any
+        # wilga/sox it is still running, then release the pipe.
+        stop_producer
+        exec {PROD_FD}<&-
+
+        if [ -f "$WORKDIR/failed" ]; then
+            echo -e "${RED}❌ Wilga failed. Last log lines:${NC}"
+            tail -n 5 "$ERR_LOG"
+            exit 1
+        fi
+    fi
+}
+
+main "$@"
