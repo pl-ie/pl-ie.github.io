@@ -4,7 +4,7 @@ WILGA_ENV="${WILGA_ENV:-$HOME/wilga-env}"
 source "$WILGA_ENV/bin/activate" 2>/dev/null
 
 # ========================================================================
-# UCZ v8.7 - Wilga Edition + Wake Lock Support + Real-time Record
+# UCZ v9.1 - Wilga Edition + Wake Lock Support + Real-time Record
 #
 # v8.1: fixed "q" hanging in live mode on systems where sox does not die
 #       from SIGPIPE (sox-ng on Ubuntu 26.04 reports "Broken pipe" but exits
@@ -82,8 +82,7 @@ acquire_wakelock() {
             echo -e "${GREEN}🔒 Wake lock enabled (gnome-session-inhibit, PID: $inhibit_pid)${NC}"
             return 0
         else
-            echo -e "${YELLOW}⚠️  No wake lock tools available for Linux${NC}"
-            echo -e "${YELLOW}    Install: systemd (systemd-inhibit) or caffeine${NC}"
+            echo -e "${YELLOW}⚠️  No wake lock tool${NC}"
             return 1
         fi
     fi
@@ -312,8 +311,8 @@ UP seek +120 relative+keyframes
 DOWN seek -120 relative+keyframes
 HOME seek 0 absolute
 r seek 0 absolute
-9 add volume -5
-0 add volume +5
+4 add volume -5
+6 add volume +5
 o show-text "Buffer: ${demuxer-cache-duration}s cached" 5000
 ENTER ignore
 KP_ENTER ignore
@@ -358,7 +357,7 @@ main() {
 
     if [ -z "$1" ]; then
         echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
-        echo -e "${YELLOW}🎙️  UCZ v8.7 - Universal TTS Reader (Wilga + Wake Lock + Real-time Record)${NC}"
+        echo -e "${YELLOW}🎙️  UCZ v9.1 - Universal TTS Reader (Wilga + Wake Lock + Real-time Record)${NC}"
         echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
         echo -e "${GREEN}Usage:${NC}"
         echo -e "  ${YELLOW}ucz file.txt${NC}                              # Read aloud (live)"
@@ -535,9 +534,9 @@ main() {
 
     if [ "$RECORD_MODE" = true ]; then
         echo -e "${YELLOW}🎙️  RECORDING TO: ${OUTPUT_FILE}${NC}"
-        echo -e "${CYAN}  SPACE or p : Pause / Resume recording${NC}"
+        echo -e "${CYAN}  SPACE / p : Pause / Resume${NC}"
         if [ "$REALTIME" = true ]; then
-            echo -e "${CYAN}  f          : Full speed on/off (back to ${REALTIME_PCT}%)${NC}"
+            echo -e "${CYAN}  f         : Full speed on/off${NC}"
         fi
         echo -e "${GREEN}⚡ TTS START: Wilga [${LANG_CODE} / ${voice_label}]${NC}"
 
@@ -591,30 +590,30 @@ main() {
                         # Stop the running synthesis and hold the next chunk
                         touch "$PAUSE_FLAG"
                         pkill -STOP -f "$WORKDIR/chunk_" 2>/dev/null
-                        printf "\r\033[K${YELLOW}⏸  Recording paused — technical break (low battery)${NC}\n" >/dev/tty
+                        printf "\r\033[K${YELLOW}⏸  Paused${NC}\n" >/dev/tty
                     else
                         pkill -CONT -f "$WORKDIR/chunk_" 2>/dev/null
                         rm -f "$PAUSE_FLAG"
-                        printf "\r\033[K${GREEN}▶  Resuming recording...${NC}\n" >/dev/tty
+                        printf "\r\033[K${GREEN}▶  Resumed${NC}\n" >/dev/tty
                     fi
                 elif [ "$REALTIME" = true ] && { [ "$char" = "f" ] || [ "$char" = "F" ]; }; then
                     # Toggle the pv rate limit of the running pipeline
                     local pv_pid new_rate
                     pv_pid=$(pgrep -f "pv .*-N ucz_$$" | head -1)
                     if [ -z "$pv_pid" ]; then
-                        printf "\r\033[K${RED}⚠️  pv process not found${NC}\n" >/dev/tty
+                        printf "\r\033[K${RED}⚠️  pv not found${NC}\n" >/dev/tty
                     elif [ ! -f "$WORKDIR/fullspeed" ]; then
                         if pv -R "$pv_pid" -L 1000000000 >/dev/null 2>&1; then
                             touch "$WORKDIR/fullspeed"
-                            printf "\r\033[K${RED}⚡ Full speed (limit removed, was ${REALTIME_PCT}%%)${NC}\n" >/dev/tty
+                            printf "\r\033[K${RED}⚡ Full speed${NC}\n" >/dev/tty
                         else
-                            printf "\r\033[K${RED}⚠️  pv -R failed (pv too old?)${NC}\n" >/dev/tty
+                            printf "\r\033[K${RED}⚠️  pv -R failed${NC}\n" >/dev/tty
                         fi
                     else
                         new_rate=$((SAMPLE_RATE * 2 * REALTIME_PCT / 100))
                         if pv -R "$pv_pid" -L "$new_rate" >/dev/null 2>&1; then
                             rm -f "$WORKDIR/fullspeed"
-                            printf "\r\033[K${CYAN}🐢 Throttled again: ${REALTIME_PCT}%% of real-time${NC}\n" >/dev/tty
+                            printf "\r\033[K${CYAN}🐢 Throttled ${REALTIME_PCT}%%${NC}\n" >/dev/tty
                         else
                             printf "\r\033[K${RED}⚠️  pv -R failed${NC}\n" >/dev/tty
                         fi
@@ -695,6 +694,7 @@ main() {
         echo -e "${CYAN}  ↑ / ↓   : +120 / -120 sec${NC}"
         echo -e "${CYAN}  r/HOME  : Restart${NC}"
         echo -e "${CYAN}  SPACE   : Pause / Resume${NC}"
+        echo -e "${CYAN}  4 / 6   : Vol Down / Up${NC}"
         echo -e "${CYAN}  o       : Buffer status${NC}"
         echo -e "${CYAN}  q       : Quit${NC}"
 
@@ -709,6 +709,7 @@ main() {
         PROD_PID=$!
 
         mpv --no-video --vo=null \
+            --msg-level=all=error,statusline=status \
             --no-input-default-bindings \
             --input-conf="$input_conf" \
             --force-seekable=yes \
