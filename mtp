@@ -5,15 +5,8 @@
 # q = quit (saves position)
 # 4 / 6 = volume down / up (one-handed use)
 # v1.3: auto-reload of growing .part files (detects size/duration change)
-# v1.4: word filter - play the newest file whose name contains given words
-#
-# Usage:
-#   mtp                 - play the newest .part file (else the newest media file)
-#   mtp file            - play the given file
-#   mtp word [word ...] - play the newest file whose name contains ALL the words
-#                         (case-insensitive); .part files (downloads in
-#                         progress) come first; * and ? work as wildcards
-#                         (quote them so the shell does not expand them)
+# v1.4: h = type a number of minutes and press Enter to continue from there
+#       (BackSpace corrects, h or ESC cancels)
 
 G='\033[1;32m'
 Y='\033[1;33m'
@@ -75,6 +68,7 @@ UP seek +120 relative+keyframes
 DOWN seek -120 relative+keyframes
 HOME seek 0 absolute
 r seek 0 absolute
+h script-binding goto-minute
 o show-text "Buffer: ${demuxer-cache-duration}s | ${demuxer-cache-time}s cached" 5000
 e quit 3
 u quit 42
@@ -103,6 +97,7 @@ local last_reload = 0
 -- Files with real duration in metadata (yt-dlp .part etc.) are left alone.
 local est_mode, load_size, load_dur, checked = false, 0, nil, false
 local last_pos = nil
+local typed = nil           -- digits typed after 'h' (nil = prompt closed)
 
 local function fsize()
     if not path then return nil end
@@ -161,7 +156,7 @@ end)
 
 mp.observe_property("duration", "number", function(_, d)
     if not d then return end
-    if last_dur and math.abs(d - last_dur) > 1 then
+    if last_dur and math.abs(d - last_dur) > 1 and not typed then
         mp.osd_message("Duration: " .. fmt(last_dur) .. " -> " .. fmt(d), 3)
     end
     last_dur = d
@@ -179,9 +174,9 @@ mp.add_periodic_timer(INTERVAL, function()
         -- live estimate: duration scales with the file size
         dur_txt = "~" .. hms(load_dur * size / load_size)
     end
-    -- Track duration is printed in bold green (\27[1;32m = same as "Resuming from")
+    -- Track duration is printed in terminal green (\27[32m = prompt-like green)
     mp.set_property("options/term-status-msg",
-        string.format("${time-pos}/\27[1;32m%s\27[0m | V:${volume}%%\nLive file size: %.1f MB", dur_txt, size / 1048576))
+        string.format("${time-pos}/\27[32m%s\27[0m | V:${volume}%%\nLive file size: %.1f MB", dur_txt, size / 1048576))
 
     local pos = mp.get_property_number("time-pos")
     if not pos then return end
@@ -201,7 +196,8 @@ mp.add_periodic_timer(INTERVAL, function()
     -- For estimated durations (est_mode) the old near-end test still applies.
     local near = eof or starved or stalled or (not dur)
                  or (est_mode and (dur - pos) < NEAR_END)
-    if (size - last_size) >= MIN_GROWTH and near
+    -- no reload while a minute number is being typed
+    if (size - last_size) >= MIN_GROWTH and near and not typed
        and (mp.get_time() - last_reload) > COOLDOWN then
         local paused = user_paused
         mp.osd_message(string.format("Reload: +%.1f MB", (size - last_size) / 1048576), 2)
@@ -211,6 +207,82 @@ mp.add_periodic_timer(INTERVAL, function()
             options = string.format("start=%.2f,pause=%s", pos, paused and "yes" or "no"),
         })
     end
+end)
+
+-- h: ask for a minute number and continue playing from there. The digit keys,
+-- Enter, BackSpace and ESC are taken over only while the prompt is open, so
+-- 4 / 6 work as volume keys again as soon as it closes.
+local bound = {}       -- names of the temporary key bindings
+
+local function close_prompt()
+    for _, name in ipairs(bound) do mp.remove_key_binding(name) end
+    bound = {}
+    typed = nil
+    mp.osd_message("", 0)
+end
+
+local function show_prompt()
+    mp.osd_message("Go to minute: " .. typed .. "_", 3600)
+end
+
+local function accept()
+    local minutes = tonumber(typed)
+    close_prompt()
+    if not minutes then return end
+
+    local secs = minutes * 60
+    local dur = mp.get_property_number("duration")
+    local avail = dur
+    -- growing WAV etc.: the file may already be longer than what mpv loaded
+    local size = fsize()
+    if est_mode and load_dur and load_size > 0 and size then
+        avail = load_dur * size / load_size
+    end
+
+    if avail and avail > 0 and secs >= avail then
+        mp.osd_message(string.format("No minute %d - track has %d min",
+            minutes, math.floor(avail / 60)), 3)
+        return
+    end
+
+    if est_mode and dur and secs >= dur and path then
+        -- the target is in data added after loading: reload and start there
+        last_reload = mp.get_time()
+        mp.command_native({
+            name = "loadfile", url = path, flags = "replace",
+            options = string.format("start=%d,pause=%s", secs,
+                mp.get_property_bool("pause", false)
+                and not mp.get_property_bool("eof-reached", false)
+                and "yes" or "no"),
+        })
+    else
+        mp.commandv("seek", tostring(secs), "absolute")
+    end
+end
+
+local function bind(key, fn)
+    local name = "mtp-goto-" .. key
+    mp.add_forced_key_binding(key, name, fn)
+    bound[#bound + 1] = name
+end
+
+mp.add_key_binding(nil, "goto-minute", function()
+    if typed then return end
+    typed = ""
+    for d = 0, 9 do
+        local function add()
+            if #typed < 4 then typed = typed .. d end
+            show_prompt()
+        end
+        bind(tostring(d), add)
+        bind("KP" .. d, add)
+    end
+    bind("BS", function() typed = typed:sub(1, -2); show_prompt() end)
+    bind("ENTER", accept)
+    bind("KP_ENTER", accept)
+    bind("ESC", close_prompt)
+    bind("h", close_prompt)
+    show_prompt()
 end)
 EOF
 }
@@ -232,7 +304,7 @@ _show_file_info() {
     echo -e "${Y}  SPACE  : Pause / Resume                 ${R}"
     echo -e "${Y}  r/HOME : Restart |  u: Refresh         ${R}"
     echo -e "${Y}  q      : Quit    |  o: OSD             ${R}"
-    echo -e "${Y}  e      : EOF menu                      ${R}"
+    echo -e "${Y}  e      : EOF menu |  h: Go to minute   ${R}"
     echo -e "${C}____________________________________________________________${R}"
     if [[ "$file" == *.part ]]; then
         echo -e "${Y}📥 Downloading (.part) - auto-reload on${R}"
@@ -331,7 +403,7 @@ _run_mpv() {
 
     local _MC=$'\033[1;36m'
     local _MR=$'\033[0m'
-    local _MG=$'\033[1;32m'   # bold green (same as "Resuming from") for the track duration
+    local _MG=$'\033[32m'   # terminal-prompt-like green for the track duration
 
     # Note: the Lua script (grow_lua) rewrites term-status-msg every 2 s with the
     # live file size, so the duration color is set there too (see _create_grow_lua).
@@ -416,57 +488,14 @@ _check_and_switch() {
     fi
 }
 
-# === WORD FILTER ===
-# Does the file name contain every given word? (case-insensitive, literal; a
-# word with * or ? is used as a glob pattern instead). $1 = name, rest = words.
-_name_matches() {
-    local name="${1,,}" w
-    shift
-    for w in "$@"; do
-        w="${w,,}"
-        if [[ "$w" == *[*?]* ]]; then
-            [[ "$name" == *$w* ]] || return 1
-        else
-            [[ "$name" == *"$w"* ]] || return 1
-        fi
-    done
-    return 0
-}
-
-# Fills MATCHES with the files in the current directory that match all the
-# words ("$@"): newest first, .part files (downloads in progress) before
-# finished media files - the same preference as the no-argument auto-select.
-MATCHES=()
-_find_matches() {
-    local f
-    MATCHES=()
-    while IFS= read -r f; do
-        _name_matches "$f" "$@" && MATCHES+=("$f")
-    done < <(ls -t -- *.part 2>/dev/null)
-    while IFS= read -r f; do
-        _name_matches "$f" "$@" && MATCHES+=("$f")
-    done < <(ls -t -- *.mp4 *.mkv *.webm *.avi *.mp3 *.opus \
-                      *.ogg *.m4a *.flac *.wav 2>/dev/null)
-}
-
 # === FILE SELECTION ===
-# one argument that is an existing file (or looks like a path) = that file;
-# any other argument(s) = words for the filter; no argument = newest file
-if [[ $# -eq 1 && ( -f "$1" || "$1" == */* ) ]]; then
+if [[ -n "$1" ]]; then
     CURRENT_FILE="$1"
     if [[ ! -f "$CURRENT_FILE" ]]; then
         echo -e "${Y}❌ File not found: $CURRENT_FILE${R}"
         exit 1
     fi
     echo -e "${C}📂 File selected from argument${R}"
-elif (( $# > 0 )); then
-    _find_matches "$@"
-    if (( ${#MATCHES[@]} == 0 )); then
-        echo -e "${Y}❌ No file matching: $*${R}"
-        exit 1
-    fi
-    CURRENT_FILE="${MATCHES[0]}"
-    echo -e "${C}🔎 Filter: ${Y}$*${C} - ${#MATCHES[@]} match(es), playing the newest${R}"
 else
     CURRENT_FILE=$(ls -t *.part 2>/dev/null | head -1)
     if [[ -z "$CURRENT_FILE" ]]; then
