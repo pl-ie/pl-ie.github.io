@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MPL PRO v3.3.1 - Media Playlist Player
+# MPL PRO v3.4.0 - Media Playlist Player
 # Play local audio/video files with playlist management
 # Press 'u' during playback to refresh the playlist without losing your position
 # Press 'd' / 'o' during playback to sort newest-first / oldest-first (press the
@@ -11,6 +11,9 @@
 # Press 'm' in menu to switch mode: 1 = normal, 2 = sample (asks for seconds);
 # playing starts at once in the chosen mode
 # Press 's' during sample playback to enter a new sample length
+# Press 'h' during playback, type a number of minutes and press Enter to
+# continue from that minute (BackSpace corrects, h or ESC cancels); in sample
+# mode the track then goes on in full, just like after 'p'
 # Press 'm' during playback to switch sample <-> normal for the rest of the list
 #
 # Usage:
@@ -68,6 +71,8 @@ SAMPLE_LAST=15     # last chosen sample length (default offered by the 'm' menu)
 START_NUM=0        # -n N: track number to start playing at (1-based, 0 = off)
 SORT_MODE="name"   # "name" (default, sort -V), "newest" or "oldest"
 CUR_IDX=0          # playlist index of the track that was playing when mpv quit
+SEEK_TO=0          # seconds to jump to when the next mpv run loads (0 = off)
+JUMP_SECS=0        # seconds requested with 'h' in sample mode
 ALL_FILES=()
 files=()
 
@@ -233,6 +238,7 @@ RIGHT seek +20 relative+keyframes
 UP seek +120 relative+keyframes
 DOWN seek -120 relative+keyframes
 HOME seek 0 absolute
+h script-binding goto-minute
 m quit 50
 u quit 42
 g quit 43
@@ -267,11 +273,15 @@ EOF
 #   mpl-sample  seconds per track in sample mode (0 = off)
 #   mpl-full    "yes" while one track is played in full from sample mode
 #   mpl-state   file that receives the current playlist index
+#   mpl-seek    seconds to jump to once the first track is loaded (0 = off)
+#   mpl-jump    file that receives the seconds typed after 'h' in sample mode
 _create_mpl_lua() {
     cat > "$1" <<'EOF'
 local sample = tonumber(mp.get_opt("mpl-sample")) or 0
 local full   = mp.get_opt("mpl-full") == "yes"
 local state  = mp.get_opt("mpl-state")
+local seek   = tonumber(mp.get_opt("mpl-seek")) or 0
+local jump   = mp.get_opt("mpl-jump")
 
 -- keep the index of the current track in the state file, so the shell can
 -- tell which track was playing when mpv quit (used by u, g and p)
@@ -293,6 +303,91 @@ if full then
         if ev.reason == "eof" then mp.commandv("quit", "46") end
     end)
 end
+
+-- jump to the requested minute after mpl was restarted from sample mode (this
+-- runs after watch_later resume, so it overrides the saved position)
+if seek > 0 then
+    local done = false
+    mp.register_event("file-loaded", function()
+        if done then return end
+        done = true
+        mp.commandv("seek", tostring(seek), "absolute")
+    end)
+end
+
+-- h: ask for a minute number and continue playing from there. The digit keys,
+-- Enter, BackSpace and ESC are taken over only while the prompt is open, so
+-- 4 / 6 work as volume keys again as soon as it closes.
+local typed = nil      -- digits typed so far (nil = prompt closed)
+local bound = {}       -- names of the temporary key bindings
+
+local function close_prompt()
+    for _, name in ipairs(bound) do mp.remove_key_binding(name) end
+    bound = {}
+    typed = nil
+    mp.osd_message("", 0)
+end
+
+local function show_prompt()
+    mp.osd_message("Go to minute: " .. typed .. "_", 3600)
+end
+
+local function accept()
+    local minutes = tonumber(typed)
+    close_prompt()
+    if not minutes then return end
+
+    local secs = minutes * 60
+    local dur = mp.get_property_number("duration")
+    if dur and dur > 0 and secs >= dur then
+        mp.osd_message(string.format("No minute %d - track has %d min",
+            minutes, math.floor(dur / 60)), 3)
+        return
+    end
+
+    if sample > 0 then
+        -- the sample end point would stop the track at once: hand the target
+        -- to the shell, which replays this track in full (exit code 53)
+        local f = jump and io.open(jump, "w")
+        if f then
+            f:write(string.format("%d", secs), "\n")
+            f:close()
+            mp.commandv("quit", "53")
+        end
+    else
+        mp.commandv("seek", tostring(secs), "absolute")
+    end
+end
+
+local function bind(key, fn)
+    local name = "mpl-goto-" .. key
+    mp.add_forced_key_binding(key, name, fn)
+    bound[#bound + 1] = name
+end
+
+mp.add_key_binding(nil, "goto-minute", function()
+    if typed then return end
+    typed = ""
+    for d = 0, 9 do
+        local function add()
+            if #typed < 4 then typed = typed .. d end
+            show_prompt()
+        end
+        bind(tostring(d), add)
+        bind("KP" .. d, add)
+    end
+    bind("BS", function() typed = typed:sub(1, -2); show_prompt() end)
+    bind("ENTER", accept)
+    bind("KP_ENTER", accept)
+    bind("ESC", close_prompt)
+    bind("h", close_prompt)
+    show_prompt()
+end)
+
+-- a new track closes a prompt left open
+mp.register_event("start-file", function()
+    if typed then close_prompt() end
+end)
 
 -- sample mode: status line ends with a yellow countdown of the seconds left
 -- in the sample. If the track is shorter than the sample, the countdown runs
@@ -334,7 +429,7 @@ EOF
 # Print player header with key bindings
 _show_header() {
     echo -e "${C}____________________________________________________________${R}"
-    echo -e "${C}  MPL PRO v3.3.1 | OFFLINE PLAYER                          ${R}"
+    echo -e "${C}  MPL PRO v3.4.0 | OFFLINE PLAYER                          ${R}"
     echo -e "${C}____________________________________________________________${R}"
     echo -e "${Y}  4 / 6  : Volume down / up              ${R}"
     echo -e "${Y}  , / .  : Seek -10 / +10 sec            ${R}"
@@ -353,7 +448,7 @@ _show_header() {
     [[ "$SORT_MODE" == "newest" ]] && c_d="$G"
     [[ "$SORT_MODE" == "oldest" ]] && c_o="$G"
     echo -e "${c_d}  d${Y} / ${c_o}o${Y}  : Sort ${c_d}newest${Y} / ${c_o}oldest${Y}          ${R}"
-    echo -e "${Y}  g: Go to track                         ${R}"
+    echo -e "${Y}  g: Go to track | h: Go to minute       ${R}"
     (( TSAMPLE > 0 )) && echo -e "${Y}  p: Play this track in full             ${R}"
     if (( TSAMPLE > 0 )); then
         echo -e "${Y}  m: Normal mode (stop sampling)         ${R}"
@@ -414,9 +509,10 @@ _run_mpv() {
     local fav_helper=$(mktemp)
     local state_file=$(mktemp)
     local mpl_lua=$(mktemp --suffix=.lua)   # mpv needs the .lua suffix
+    local jump_file=$(mktemp)
     _create_mpl_lua "$mpl_lua"
     # Set after all temp files exist so the trap string contains every path
-    trap "rm -f '$input_conf' '$fav_helper' '$state_file' '$mpl_lua'" RETURN
+    trap "rm -f '$input_conf' '$fav_helper' '$state_file' '$mpl_lua' '$jump_file'" RETURN
 
     # helper run by mpv on "f": adds the given path to $FAV_PLAYLIST (no duplicates)
     cat > "$fav_helper" <<'FAVEOF'
@@ -442,7 +538,8 @@ FAVEOF
     # Options for the Lua helper (it also draws the sample countdown)
     local full_flag="no"
     [[ "$run_mode" == "full" ]] && full_flag="yes"
-    local script_opts="mpl-sample=${sample},mpl-full=${full_flag},mpl-state=${state_file}"
+    local script_opts="mpl-sample=${sample},mpl-full=${full_flag},mpl-state=${state_file},mpl-seek=${SEEK_TO},mpl-jump=${jump_file}"
+    SEEK_TO=0   # one jump only
 
     # Status line: time-pos / duration (bold green) [/ yellow countdown in
     # sample mode] | volume. The "/" separators are bold white. The track
@@ -488,6 +585,10 @@ FAVEOF
     st=$(cat "$state_file" 2>/dev/null)
     [[ "$st" =~ ^[0-9]+$ ]] && CUR_IDX="$st"
 
+    JUMP_SECS=0
+    st=$(cat "$jump_file" 2>/dev/null)
+    [[ "$st" =~ ^[0-9]+$ ]] && JUMP_SECS="$st"
+
     _save_volume_from_watch_later
     return $exit_code
 }
@@ -515,7 +616,8 @@ _ask_sample_secs() {
 #   50 = m (switch sample <-> normal for the rest of the list),
 #   51 = d (sort newest first), 52 = o (sort oldest first); the same key
 #        again returns to name order. Both rescan the directory and start
-#        again from track 1 of the sorted list (like mpl -d / mpl -o).
+#        again from track 1 of the sorted list (like mpl -d / mpl -o),
+#   53 = h in sample mode (play the current track in full from that minute)
 _play_with_refresh() {
     local start_idx="${1:-0}"
     local run_mode="normal"   # "full" while a single track is played in full
@@ -599,6 +701,13 @@ _play_with_refresh() {
             # p: replay the current track in full, from the saved position
             start_idx=$cur_idx
             run_mode="full"
+            continue
+
+        elif [[ $exit_code -eq 53 ]]; then
+            # h in sample mode: full track from the typed minute
+            start_idx=$cur_idx
+            run_mode="full"
+            SEEK_TO=$JUMP_SECS
             continue
 
         elif [[ $exit_code -eq 46 || $exit_code -eq 47 ]]; then
