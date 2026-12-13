@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MT - Media Terminal Player v1.3.9
+# MT - Media Terminal Player v1.4.0
 # A lightweight terminal media player with paginated file browser.
 # Plays local audio/video files using mpv with resume support.
 #
@@ -33,6 +33,8 @@
 #   d / o            - sort newest first / oldest first (same key again = back
 #                      to name order); the directory is rescanned and playing
 #                      restarts at track 1 of the sorted list
+#   h                - type a number of minutes and press Enter to continue
+#                      from there (BackSpace corrects, h or ESC cancels)
 
 termux-wake-lock 2>/dev/null || true
 
@@ -56,6 +58,7 @@ PLAYLIST_FILE="$HOME/.mt_current_playlist.m3u"
 DURATION_CACHE=$(mktemp)
 DUR_DB=$(mktemp)          # lines: "seconds<TAB>path"
 INPUT_CONF=$(mktemp)
+GOTO_LUA=$(mktemp --suffix=.lua)   # mpv needs the .lua suffix
 CURRENT_PAGE=0
 LAST_H=0
 LAST_W=0
@@ -70,7 +73,7 @@ TERM_H=24
 TERM_W=80
 declare -A DUR
 
-trap "[[ -n \"\$CALC_PID\" ]] && kill \"\$CALC_PID\" 2>/dev/null; rm -f '$DURATION_CACHE' '$DUR_DB' '$INPUT_CONF'" EXIT
+trap "[[ -n \"\$CALC_PID\" ]] && kill \"\$CALC_PID\" 2>/dev/null; rm -f '$DURATION_CACHE' '$DUR_DB' '$INPUT_CONF' '$GOTO_LUA'" EXIT
 
 # === KEY BINDINGS ===
 _create_input_conf() {
@@ -88,12 +91,80 @@ n playlist-next
 b playlist-prev
 s cycle-values loop-playlist inf no
 HOME seek 0 absolute
+h script-binding goto-minute
 u quit 42
 q quit 43
 g quit 44
 d quit 51
 o quit 52
 ENTER playlist-next
+EOF
+}
+
+# === MPV LUA HELPER: 'h' = go to minute ===
+_create_goto_lua() {
+    cat > "$GOTO_LUA" <<'EOF'
+-- h: ask for a minute number and continue playing from there. The digit keys,
+-- Enter, BackSpace and ESC are taken over only while the prompt is open, so
+-- 4 / 6 work as volume keys again as soon as it closes.
+local typed = nil      -- digits typed so far (nil = prompt closed)
+local bound = {}       -- names of the temporary key bindings
+
+local function close_prompt()
+    for _, name in ipairs(bound) do mp.remove_key_binding(name) end
+    bound = {}
+    typed = nil
+    mp.osd_message("", 0)
+end
+
+local function show_prompt()
+    mp.osd_message("Go to minute: " .. typed .. "_", 3600)
+end
+
+local function accept()
+    local minutes = tonumber(typed)
+    close_prompt()
+    if not minutes then return end
+
+    local secs = minutes * 60
+    local dur = mp.get_property_number("duration")
+    if dur and dur > 0 and secs >= dur then
+        mp.osd_message(string.format("No minute %d - track has %d min",
+            minutes, math.floor(dur / 60)), 3)
+        return
+    end
+    mp.commandv("seek", tostring(secs), "absolute")
+end
+
+local function bind(key, fn)
+    local name = "mt-goto-" .. key
+    mp.add_forced_key_binding(key, name, fn)
+    bound[#bound + 1] = name
+end
+
+mp.add_key_binding(nil, "goto-minute", function()
+    if typed then return end
+    typed = ""
+    for d = 0, 9 do
+        local function add()
+            if #typed < 4 then typed = typed .. d end
+            show_prompt()
+        end
+        bind(tostring(d), add)
+        bind("KP" .. d, add)
+    end
+    bind("BS", function() typed = typed:sub(1, -2); show_prompt() end)
+    bind("ENTER", accept)
+    bind("KP_ENTER", accept)
+    bind("ESC", close_prompt)
+    bind("h", close_prompt)
+    show_prompt()
+end)
+
+-- a new track closes a prompt left open
+mp.register_event("start-file", function()
+    if typed then close_prompt() end
+end)
 EOF
 }
 
@@ -415,7 +486,7 @@ _show_playback_header() {
     echo -e "\n${Y}  HOME   : Restart  |  q: Menu${R}"
     echo -e "\n${Y}  u: Refresh playlist${R}"
     echo -e "\n${Y}  d / o  : Newest / Oldest${R}"
-    echo -e "\n${Y}  g: Go to track${R}"
+    echo -e "\n${Y}  g: Go to track | h: Go to minute${R}"
     echo -e "\n${C}____________________________________________________________${R}"
 }
 
@@ -463,6 +534,7 @@ _run_mpv() {
         --watch-later-directory="$WATCH_LATER_BASE" \
         --watch-later-options-remove=pause \
         --input-conf="$INPUT_CONF" \
+        --script="$GOTO_LUA" \
         --term-status-msg="\${time-pos}/${_SC}\${duration}${_MR} | V:\${volume}%" \
         --term-playing-msg="${_MC}▶ ${_SC}[\${playlist-pos-1}/\${playlist-count}]${_MC} \${filename}${_MR}"
 
@@ -759,6 +831,7 @@ if [[ -n "$FILTER" ]]; then
 fi
 
 _create_input_conf
+_create_goto_lua
 _calc_duration
 _draw_browser
 
@@ -793,4 +866,4 @@ while :; do
     fi
 done
 
-# === END OF FILE (mt v1.3.9) ===
+# === END OF FILE (mt v1.4.0) ===
