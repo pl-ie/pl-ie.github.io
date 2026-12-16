@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MT - Media Terminal Player v1.4.0
+# MT - Media Terminal Player v1.5.1
 # A lightweight terminal media player with paginated file browser.
 # Plays local audio/video files using mpv with resume support.
 #
@@ -15,6 +15,11 @@
 #   mt -d            - open browser sorted by file date, newest first
 #                      (--oldest / --newest also work; combine with a filter
 #                      and/or a directory in any order)
+#   mt -s            - sort by length and start playing at once, shortest first
+#   mt -l            - sort by length and start playing at once, longest first
+#                      (--shortest / --longest also work; combine with a filter
+#                      and/or a directory in any order)
+#   mt -h            - show help (--help also works)
 #
 # Controls (browser):
 #   [number] + ENTER - play file by number
@@ -35,6 +40,51 @@
 #                      restarts at track 1 of the sorted list
 #   h                - type a number of minutes and press Enter to continue
 #                      from there (BackSpace corrects, h or ESC cancels)
+
+# === HELP (-h / --help) ===
+_show_help() {
+    cat <<'EOF'
+MT - Media Terminal Player v1.5.1
+
+Usage: mt [options] [filter] [dir]
+
+Options:
+  -h, --help      show this help
+  -s, --shortest  play now, shortest first
+  -l, --longest   play now, longest first
+  -d, --newest    sort by date, newest first
+  -o, --oldest    sort by date, oldest first
+
+Examples:
+  mt              current directory
+  mt /path        given directory
+  mt course       filter "course"
+  mt -s course    filtered, shortest first
+
+Browser keys:
+  number+ENTER    play that file
+  PgUp / PgDn     scroll pages
+  a   play all        u   refresh
+  t   time filter     l   length sort
+  n   newest          o   oldest
+  /   search          q   clear / quit
+
+Playback keys:
+  SPACE   pause         4 / 6   volume
+  , / .   -/+ 10 s      n / b   next / prev
+  Left/Right  -/+ 20 s  Up/Down +/- 120 s
+  HOME    restart       s   loop
+  g   go to track       h   go to minute
+  d   newest            o   oldest
+  u   refresh           q   menu
+EOF
+}
+
+for _a in "$@"; do
+    case "$_a" in
+        -h|--help) _show_help; exit 0 ;;
+    esac
+done
 
 termux-wake-lock 2>/dev/null || true
 
@@ -67,6 +117,7 @@ TIME_FILTER=0
 TIME_FILTER_MODE=""
 SORT_MODE="name"          # order from the directory scan: "name" (sort -V), "newest" or "oldest" (file date)
 LEN_SORT=""               # sort of the displayed list by length: "" = off, "desc" = longest first, "asc" = shortest first
+AUTOPLAY=0                # 1 = start playing right after startup (-s / -l)
 CALC_PID=""
 MAX_ROWS=10
 TERM_H=24
@@ -212,8 +263,10 @@ _wait_durations() {
     printf "\r\033[K"
 }
 
-# === SORT DISPLAY_FILES BY LENGTH (the 'l' key) ===
+# === SORT DISPLAY_FILES BY LENGTH (the 'l' key, -s / -l) ===
 # Stable: files of equal length keep the order from the scan (name or date).
+# .part files (length unknown) go to the top in both directions, unreadable
+# files go to the end.
 _sort_display() {
     [[ -z "$LEN_SORT" ]] && return
     (( ${#DISPLAY_FILES[@]} < 2 )) && return
@@ -221,10 +274,16 @@ _sort_display() {
     _load_durations
     local key="-k1,1rn"
     [[ "$LEN_SORT" == "asc" ]] && key="-k1,1n"
-    local f
+    local f d
     mapfile -t DISPLAY_FILES < <(
         for f in "${DISPLAY_FILES[@]}"; do
-            printf '%s\t%s\n' "${DUR[$f]:-0}" "$f"
+            d="${DUR[$f]:-0}"
+            if [[ "$f" == *.part ]]; then
+                [[ "$LEN_SORT" == "asc" ]] && d=-1 || d=999999999
+            elif [[ "$LEN_SORT" == "asc" ]] && (( d == 0 )); then
+                d=999999998
+            fi
+            printf '%s\t%s\n' "$d" "$f"
         done | sort -s -t$'\t' $key | cut -f2-
     )
 }
@@ -789,13 +848,17 @@ DIR="."
 FILTER=""
 
 # Sort flags (can appear anywhere on the command line, like in mpl):
-#   -o / --oldest  open sorted by file date, oldest first
-#   -d / --newest  open sorted by file date, newest first (the last one wins)
+#   -o / --oldest    open sorted by file date, oldest first
+#   -d / --newest    open sorted by file date, newest first (the last one wins)
+#   -s / --shortest  sort by length and play at once, shortest first
+#   -l / --longest   sort by length and play at once, longest first (the last one wins)
 _args=()
 for _a in "$@"; do
     case "$_a" in
-        -o|--oldest) SORT_MODE="oldest" ;;
-        -d|--newest) SORT_MODE="newest" ;;
+        -o|--oldest)   SORT_MODE="oldest" ;;
+        -d|--newest)   SORT_MODE="newest" ;;
+        -s|--shortest) LEN_SORT="asc";  AUTOPLAY=1 ;;
+        -l|--longest)  LEN_SORT="desc"; AUTOPLAY=1 ;;
         *)  _args+=("$_a") ;;
     esac
 done
@@ -820,20 +883,29 @@ fi
 
 DISPLAY_FILES=("${ALL_FILES[@]}")
 
-if [[ -n "$FILTER" ]]; then
+# The duration scan must run before the filter: a length sort waits for it
+_calc_duration
+
+if [[ -n "$FILTER" || -n "$LEN_SORT" ]]; then
     _apply_filter
     if (( ${#DISPLAY_FILES[@]} == 0 )); then
         echo "No files matching: $FILTER"
         exit 1
     fi
-    echo -e "${C}Filter: ${Y}${FILTER}${C} — found ${G}${#DISPLAY_FILES[@]}${C} files${R}"
-    sleep 0.5
+    if [[ -n "$FILTER" ]]; then
+        echo -e "${C}Filter: ${Y}${FILTER}${C} — found ${G}${#DISPLAY_FILES[@]}${C} files${R}"
+        sleep 0.5
+    fi
 fi
 
 _create_input_conf
 _create_goto_lua
-_calc_duration
-_draw_browser
+
+if (( AUTOPLAY )); then
+    _handle_play_all      # draws the browser after playback ends
+else
+    _draw_browser
+fi
 
 # =============================================================
 # === MAIN INPUT LOOP ===
@@ -866,4 +938,4 @@ while :; do
     fi
 done
 
-# === END OF FILE (mt v1.4.0) ===
+# === END OF FILE (mt v1.5.1) ===
