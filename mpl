@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MPL PRO v3.4.0 - Media Playlist Player
+# MPL PRO v3.5.0 - Media Playlist Player
 # Play local audio/video files with playlist management
 # Press 'u' during playback to refresh the playlist without losing your position
 # Press 'd' / 'o' during playback to sort newest-first / oldest-first (press the
@@ -21,25 +21,82 @@
 #   mpl /path/to/dir     - open interactive menu in specified directory
 #   mpl -a               - play all files in current directory
 #   mpl -a /path         - play all files in specified directory
-#   mpl -s [sec]         - sample mode: play only the first [sec] seconds
+#   mpl -s               - play all files sorted by length, shortest first
+#   mpl -l               - play all files sorted by length, longest first
+#                          (--shortest / --longest; .part files come first;
+#                          the last of -s / -l wins)
+#   mpl -h               - show help (--help also works)
+#   mpl -p [sec]         - sample mode: play only the first [sec] seconds
 #                          (default 15) of every file in current directory;
 #                          the status line ends with a yellow countdown of
 #                          the seconds left in the sample; press 'p' to play
 #                          the current track in full (it resumes from where
 #                          you are); when it ends, or on 'n', sampling goes
 #                          on with the next track, on 'b' with the previous
-#   mpl -s 20 /path      - sample mode in specified directory
+#   mpl -p 20 /path      - sample mode in specified directory
 #   mpl -n N             - play all files, starting at track number N
 #                          (numbered as in the menu list)
-#   mpl -s 15 -n 10      - options combine in any order: sample mode,
+#   mpl -p 15 -n 10      - options combine in any order: sample mode,
 #                          starting at track 10
 #   mpl -d               - play all files, newest first
 #   mpl -o               - play all files, oldest first
-#   mpl -d -s 15 -n 10   - -d / -o combine with the other options too; -n
+#   mpl -d -p 15 -n 10   - -d / -o combine with the other options too; -n
 #                          counts in the sorted list (the last of -d / -o wins)
 #   mpl course           - play files matching keyword (e.g. mpl course)
 #   mpl *course*         - same with explicit wildcards
 #   mpl course /path     - keyword filter in specified directory
+
+# === HELP (-h / --help) ===
+_show_help() {
+    cat <<'EOF'
+MPL PRO v3.5.0 - Media Playlist Player
+
+Usage: mpl [options] [keyword] [dir]
+
+Options:
+  -h, --help        show this help
+  -a, --all         play all
+  -s, --shortest    play, shortest first
+  -l, --longest     play, longest first
+  -d, --newest      play, newest first
+  -o, --oldest      play, oldest first
+  -p, --sample [N]  play first N sec
+                    of each (def. 15)
+  -n, --number N    start at track N
+
+Examples:
+  mpl               menu
+  mpl -s            shortest first
+  mpl -l course     filtered, longest
+  mpl -p 20 -n 5    samples from no. 5
+
+Menu keys:
+  number  play      a  play all
+  s  shuffle        u  refresh
+  /  search         t  duration
+  n  newest         o  oldest
+  g  go to #        m  mode
+  q  quit
+
+Playback keys:
+  SPACE  pause      4/6  volume
+  , / .  10 s       n/b  next/prev
+  Left/Right  20 s  Up/Down  120 s
+  HOME   restart    q    quit/menu
+  d  newest         o  oldest
+  g  go to track    h  go to minute
+  u  refresh        f  add to fav
+  m  sample on/off  s  loop
+  In sample mode:
+  p  full track     s  sample length
+EOF
+}
+
+for _a in "$@"; do
+    case "$_a" in
+        -h|--help) _show_help; exit 0 ;;
+    esac
+done
 
 termux-wake-lock 2>/dev/null || true
 
@@ -70,6 +127,8 @@ TSAMPLE=0          # sample mode: seconds to play per track (0 = off)
 SAMPLE_LAST=15     # last chosen sample length (default offered by the 'm' menu)
 START_NUM=0        # -n N: track number to start playing at (1-based, 0 = off)
 SORT_MODE="name"   # "name" (default, sort -V), "newest" or "oldest"
+LEN_SORT=""        # sort by length: "" = off, "asc" = shortest, "desc" = longest
+declare -A DUR     # cache: path -> length in whole seconds
 CUR_IDX=0          # playlist index of the track that was playing when mpv quit
 SEEK_TO=0          # seconds to jump to when the next mpv run loads (0 = off)
 JUMP_SECS=0        # seconds requested with 'h' in sample mode
@@ -77,12 +136,26 @@ ALL_FILES=()
 files=()
 
 # === ARGUMENT PARSING ===
-# Options (-s, -a, -n, -d, -o) may come in any order and combine; what is left
+# Options (-s, -l, -p, -a, -n, -d, -o) may come in any order and combine; what is left
 # over is the keyword/directory: [keyword|dir] [dir]
 POSITIONAL=()
 while (( $# > 0 )); do
     case "$1" in
-        -s|--sample)
+        -s|--shortest)
+            # "-s 15" was sample mode up to v3.4.0: say so instead of
+            # silently searching for the keyword "15"
+            if [[ "$2" =~ ^[0-9]+$ && ! -d "$2" ]]; then
+                echo "mpl: -s now plays shortest first; sample mode is: mpl -p $2" >&2
+                exit 1
+            fi
+            MODE="playlist"
+            LEN_SORT="asc"
+            ;;
+        -l|--longest)
+            MODE="playlist"
+            LEN_SORT="desc"
+            ;;
+        -p|--sample)
             MODE="playlist"
             if [[ "$2" =~ ^[0-9]+$ ]]; then
                 TSAMPLE="$2"
@@ -128,7 +201,7 @@ elif [[ -n "${POSITIONAL[0]}" ]]; then
     FILTER="*${POSITIONAL[0]}*"
     DIR="${POSITIONAL[1]:-.}"
 fi
-# a keyword on its own opens the filtered menu; with -s/-a/-n it plays
+# a keyword on its own opens the filtered menu; with any option it plays
 [[ -n "$FILTER" && "$MODE" == "menu" ]] && MODE="filter"
 
 (( TSAMPLE > 0 )) && SAMPLE_LAST=$TSAMPLE
@@ -168,7 +241,40 @@ _rescan_files() {
     fi
 }
 
-# Apply text filter + time filter -> files[]
+# Sort files[] by length (-s / -l). .part files go to the top in both
+# directions, unreadable files to the end; equal lengths keep the scan order.
+_sort_length() {
+    [[ -z "$LEN_SORT" ]] && return
+    local f d n=0 total=${#files[@]} key="-k1,1n"
+    [[ "$LEN_SORT" == "desc" ]] && key="-k1,1rn"
+
+    # read the lengths here (not in the subshell below), so the cache is kept
+    for f in "${files[@]}"; do
+        n=$((n+1))
+        [[ "$f" == *.part || -n "${DUR[$f]}" ]] && continue
+        printf "\r${C}Reading durations: %d/%d${R}" "$n" "$total"
+        d=$(ffprobe -v quiet \
+            -show_entries format=duration \
+            -of default=noprint_wrappers=1:nokey=1 \
+            "$f" 2>/dev/null)
+        [[ "$d" =~ ^[0-9]+ ]] && DUR["$f"]=${BASH_REMATCH[0]}
+    done
+    printf "\r\033[K"
+
+    mapfile -t files < <(
+        for f in "${files[@]}"; do
+            d="${DUR[$f]}"
+            if [[ "$f" == *.part ]]; then
+                [[ "$LEN_SORT" == "asc" ]] && d=-1 || d=999999999
+            elif [[ -z "$d" ]]; then
+                [[ "$LEN_SORT" == "asc" ]] && d=999999998 || d=-1
+            fi
+            printf '%s\t%s\n' "$d" "$f"
+        done | sort -s -t$'\t' $key | cut -f2-
+    )
+}
+
+# Apply text filter + time filter + length sort -> files[]
 _apply_filter() {
     local tmp=()
 
@@ -210,6 +316,7 @@ _apply_filter() {
     fi
 
     ((${#files[@]} == 0)) && return 1
+    _sort_length
     return 0
 }
 
@@ -429,7 +536,7 @@ EOF
 # Print player header with key bindings
 _show_header() {
     echo -e "${C}____________________________________________________________${R}"
-    echo -e "${C}  MPL PRO v3.4.0 | OFFLINE PLAYER                          ${R}"
+    echo -e "${C}  MPL PRO v3.5.0 | OFFLINE PLAYER                          ${R}"
     echo -e "${C}____________________________________________________________${R}"
     echo -e "${Y}  4 / 6  : Volume down / up              ${R}"
     echo -e "${Y}  , / .  : Seek -10 / +10 sec            ${R}"
@@ -449,6 +556,8 @@ _show_header() {
     [[ "$SORT_MODE" == "oldest" ]] && c_o="$G"
     echo -e "${c_d}  d${Y} / ${c_o}o${Y}  : Sort ${c_d}newest${Y} / ${c_o}oldest${Y}          ${R}"
     echo -e "${Y}  g: Go to track | h: Go to minute       ${R}"
+    [[ "$LEN_SORT" == "asc" ]] && echo -e "${G}  Sorted by length: shortest first${R}"
+    [[ "$LEN_SORT" == "desc" ]] && echo -e "${G}  Sorted by length: longest first${R}"
     (( TSAMPLE > 0 )) && echo -e "${Y}  p: Play this track in full             ${R}"
     if (( TSAMPLE > 0 )); then
         echo -e "${Y}  m: Normal mode (stop sampling)         ${R}"
@@ -638,6 +747,7 @@ _play_with_refresh() {
                 if [[ "$SORT_MODE" == "oldest" ]]; then SORT_MODE="name"; else SORT_MODE="oldest"; fi
             fi
             if [[ $exit_code -ne 42 ]]; then
+                LEN_SORT=""     # a length sort would hide the date order
                 local sort_label="by name"
                 [[ "$SORT_MODE" == "newest" ]] && sort_label="newest first"
                 [[ "$SORT_MODE" == "oldest" ]] && sort_label="oldest first"
