@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MPL PRO v3.5.0 - Media Playlist Player
+# MPL PRO v3.6.0 - Media Playlist Player
 # Play local audio/video files with playlist management
 # Press 'u' during playback to refresh the playlist without losing your position
 # Press 'd' / 'o' during playback to sort newest-first / oldest-first (press the
@@ -25,6 +25,10 @@
 #   mpl -l               - play all files sorted by length, longest first
 #                          (--shortest / --longest; .part files come first;
 #                          the last of -s / -l wins)
+#   mpl -g SEC           - play all files, each one from second SEC (skips
+#                          intros / ads); a later saved position still wins,
+#                          tracks not longer than SEC start at 0, HOME goes
+#                          to 0; with -p the sample starts at SEC
 #   mpl -h               - show help (--help also works)
 #   mpl -p [sec]         - sample mode: play only the first [sec] seconds
 #                          (default 15) of every file in current directory;
@@ -49,7 +53,7 @@
 # === HELP (-h / --help) ===
 _show_help() {
     cat <<'EOF'
-MPL PRO v3.5.0 - Media Playlist Player
+MPL PRO v3.6.0 - Media Playlist Player
 
 Usage: mpl [options] [keyword] [dir]
 
@@ -63,12 +67,15 @@ Options:
   -p, --sample [N]  play first N sec
                     of each (def. 15)
   -n, --number N    start at track N
+  -g, --skip SEC    start every track
+                    at SEC seconds
 
 Examples:
   mpl               menu
   mpl -s            shortest first
   mpl -l course     filtered, longest
   mpl -p 20 -n 5    samples from no. 5
+  mpl -g 90         skip 90 s intro
 
 Menu keys:
   number  play      a  play all
@@ -125,6 +132,7 @@ TIME_FILTER=0
 TIME_FILTER_MODE=""
 TSAMPLE=0          # sample mode: seconds to play per track (0 = off)
 SAMPLE_LAST=15     # last chosen sample length (default offered by the 'm' menu)
+SKIP_SECS=0        # -g SEC: start every track at this second (0 = off)
 START_NUM=0        # -n N: track number to start playing at (1-based, 0 = off)
 SORT_MODE="name"   # "name" (default, sort -V), "newest" or "oldest"
 LEN_SORT=""        # sort by length: "" = off, "asc" = shortest, "desc" = longest
@@ -136,7 +144,7 @@ ALL_FILES=()
 files=()
 
 # === ARGUMENT PARSING ===
-# Options (-s, -l, -p, -a, -n, -d, -o) may come in any order and combine; what is left
+# Options (-s, -l, -p, -a, -n, -d, -o, -g) may come in any order and combine; what is left
 # over is the keyword/directory: [keyword|dir] [dir]
 POSITIONAL=()
 while (( $# > 0 )); do
@@ -181,6 +189,16 @@ while (( $# > 0 )); do
                 shift
             else
                 echo "mpl: -n needs a track number (1 or more)" >&2
+                exit 1
+            fi
+            MODE="playlist"
+            ;;
+        -g|--skip)
+            if [[ "$2" =~ ^[0-9]+$ ]]; then
+                SKIP_SECS=$((10#$2))
+                shift
+            else
+                echo "mpl: -g needs a number of seconds (e.g. mpl -g 90)" >&2
                 exit 1
             fi
             MODE="playlist"
@@ -382,6 +400,7 @@ EOF
 #   mpl-state   file that receives the current playlist index
 #   mpl-seek    seconds to jump to once the first track is loaded (0 = off)
 #   mpl-jump    file that receives the seconds typed after 'h' in sample mode
+#   mpl-skip    second every track starts at (-g, 0 = off)
 _create_mpl_lua() {
     cat > "$1" <<'EOF'
 local sample = tonumber(mp.get_opt("mpl-sample")) or 0
@@ -389,6 +408,34 @@ local full   = mp.get_opt("mpl-full") == "yes"
 local state  = mp.get_opt("mpl-state")
 local seek   = tonumber(mp.get_opt("mpl-seek")) or 0
 local jump   = mp.get_opt("mpl-jump")
+local skip   = tonumber(mp.get_opt("mpl-skip")) or 0
+local base   = 0   -- second the current track was skipped to (sample countdown)
+
+-- convert the "start" option to seconds ("none", "95.5" or "00:01:35.500")
+local function to_secs(text)
+    local total = 0
+    for part in tostring(text):gmatch("[^:]+") do
+        local n = tonumber(part)
+        if not n then return 0 end
+        total = total * 60 + n
+    end
+    return total
+end
+
+-- -g: set the start position before playback begins, so the intro is never
+-- heard. A saved (resume) position beyond the skip point is kept, and a track
+-- not longer than the skip value is played from the beginning.
+if skip > 0 then
+    mp.add_hook("on_preloaded", 50, function()
+        base = 0
+        local dur = mp.get_property_number("duration")
+        if dur and dur > 0 and skip >= dur then return end
+        base = skip
+        if to_secs(mp.get_property("options/start")) < skip then
+            mp.set_property("file-local-options/start", tostring(skip))
+        end
+    end)
+end
 
 -- keep the index of the current track in the state file, so the shell can
 -- tell which track was playing when mpv quit (used by u, g and p)
@@ -514,9 +561,9 @@ if sample > 0 then
 
         local total = sample
         local dur = mp.get_property_number("duration")
-        if dur and dur > 0 and dur < total then total = dur end
+        if dur and dur > 0 and dur - base < total then total = dur - base end
 
-        local left = math.ceil(total - pos)
+        local left = math.ceil(total - (pos - base))
         if left < 0 then left = 0 end
 
         -- only touch the status line when the displayed second changes
@@ -536,7 +583,7 @@ EOF
 # Print player header with key bindings
 _show_header() {
     echo -e "${C}____________________________________________________________${R}"
-    echo -e "${C}  MPL PRO v3.5.0 | OFFLINE PLAYER                          ${R}"
+    echo -e "${C}  MPL PRO v3.6.0 | OFFLINE PLAYER                          ${R}"
     echo -e "${C}____________________________________________________________${R}"
     echo -e "${Y}  4 / 6  : Volume down / up              ${R}"
     echo -e "${Y}  , / .  : Seek -10 / +10 sec            ${R}"
@@ -565,6 +612,7 @@ _show_header() {
         echo -e "${Y}  m: Sample mode                         ${R}"
     fi
     echo -e "${Y}  f: Fav -> ${PL_NAME}.m3u8${R}"
+    (( SKIP_SECS > 0 )) && echo -e "${G}  Skip: every track starts at ${SKIP_SECS}s${R}"
     echo -e "${C}____________________________________________________________${R}"
 }
 
@@ -641,13 +689,14 @@ FAVEOF
     # so a saved position past the sample point cannot end the track at once.
     local end_opts=()
     if (( sample > 0 )); then
-        end_opts=(--no-resume-playback --end="$sample")
+        # --length counts from the start position, so it also works with -g
+        end_opts=(--no-resume-playback --length="$sample")
     fi
 
     # Options for the Lua helper (it also draws the sample countdown)
     local full_flag="no"
     [[ "$run_mode" == "full" ]] && full_flag="yes"
-    local script_opts="mpl-sample=${sample},mpl-full=${full_flag},mpl-state=${state_file},mpl-seek=${SEEK_TO},mpl-jump=${jump_file}"
+    local script_opts="mpl-sample=${sample},mpl-full=${full_flag},mpl-state=${state_file},mpl-seek=${SEEK_TO},mpl-jump=${jump_file},mpl-skip=${SKIP_SECS}"
     SEEK_TO=0   # one jump only
 
     # Status line: time-pos / duration (bold green) [/ yellow countdown in
