@@ -4,7 +4,12 @@ WILGA_ENV="${WILGA_ENV:-$HOME/wilga-env}"
 source "$WILGA_ENV/bin/activate" 2>/dev/null
 
 # ========================================================================
-# UCZ v9.1 - Wilga Edition + Wake Lock Support + Real-time Record
+# UCZ v9.3 - Wilga Edition + Wake Lock Support + Real-time Record
+#
+# v9.3: the extracted text is also saved as /tmp/ucz_wilgacache_rec.txt or _say.txt.
+#
+# v9.2: real € and ™ are no longer replaced by quotes; broken apostrophes and dashes are
+#       repaired correctly.
 #
 # v8.1: fixed "q" hanging in live mode on systems where sox does not die
 #       from SIGPIPE (sox-ng on Ubuntu 26.04 reports "Broken pipe" but exits
@@ -141,10 +146,13 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-# --- CHARACTER POSTPROCESSING (from v4.2) ---
+# --- CHARACTER POSTPROCESSING ---
+# Repairs broken quotes and dashes (UTF-8 once read as cp1252). Only whole sequences starting
+# with "â€" are replaced, so real € and ™ stay. The bare "â€" rule must be last.
+FIX_RULES='s/â€œ/"/g; s/â€ž/"/g; s/â€™/'\''/g; s/â€˜/'\''/g; s/â€“/–/g; s/â€”/—/g; s/â€¦/…/g; s/â€\xc2\x9d/"/g; s/â€/"/g'
+
 clean_text() {
-    sed 's/â€œ/"/g; s/â€/"/g; s/â€™/'\''/g; s/€œ/"/g; s/€/"/g; s/™/'\''/g' | \
-    tr -d '\000-\010\013\014\016-\037'
+    sed "$FIX_RULES" | tr -d '\000-\010\013\014\016-\037'
 }
 
 # --- TEXT CHUNKING ---
@@ -357,7 +365,7 @@ main() {
 
     if [ -z "$1" ]; then
         echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
-        echo -e "${YELLOW}🎙️  UCZ v9.1 - Universal TTS Reader (Wilga + Wake Lock + Real-time Record)${NC}"
+        echo -e "${YELLOW}🎙️  UCZ v9.3 - Universal TTS Reader (Wilga + Wake Lock + Real-time Record)${NC}"
         echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
         echo -e "${GREEN}Usage:${NC}"
         echo -e "  ${YELLOW}ucz file.txt${NC}                              # Read aloud (live)"
@@ -521,6 +529,12 @@ main() {
         echo -e "${RED}❌ Error: Failed to extract text.${NC}"
         exit 1
     fi
+
+    # Copy of the extracted text, kept after the run: rec = recording, say = live reading
+    local cache_mode="say"
+    [ "$RECORD_MODE" = true ] && cache_mode="rec"
+    local cache_file="/tmp/ucz_wilgacache_${cache_mode}.txt"
+    { rm -f "$cache_file" && cp "$TMP_TEXT" "$cache_file"; } 2>/dev/null || true
 
     clean_text < "$TMP_TEXT" > "$WORKDIR/clean.txt"
     CHUNK_COUNT=$(chunk_text "$WORKDIR/clean.txt" "$WORKDIR" "$CHUNK_CHARS")
