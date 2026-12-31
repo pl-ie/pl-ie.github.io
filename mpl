@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MPL PRO v3.6.0 - Media Playlist Player
+# MPL PRO v3.6.1 - Media Playlist Player
 # Play local audio/video files with playlist management
 # Press 'u' during playback to refresh the playlist without losing your position
 # Press 'd' / 'o' during playback to sort newest-first / oldest-first (press the
@@ -11,6 +11,7 @@
 # Press 'm' in menu to switch mode: 1 = normal, 2 = sample (asks for seconds);
 # playing starts at once in the chosen mode
 # Press 's' during sample playback to enter a new sample length
+# Press ESC at the sample length question to cancel it (nothing changes)
 # Press 'h' during playback, type a number of minutes and press Enter to
 # continue from that minute (BackSpace corrects, h or ESC cancels); in sample
 # mode the track then goes on in full, just like after 'p'
@@ -53,7 +54,7 @@
 # === HELP (-h / --help) ===
 _show_help() {
     cat <<'EOF'
-MPL PRO v3.6.0 - Media Playlist Player
+MPL PRO v3.6.1 - Media Playlist Player
 
 Usage: mpl [options] [keyword] [dir]
 
@@ -96,6 +97,7 @@ Playback keys:
   m  sample on/off  s  loop
   In sample mode:
   p  full track     s  sample length
+  ESC cancels the length question
 EOF
 }
 
@@ -583,7 +585,7 @@ EOF
 # Print player header with key bindings
 _show_header() {
     echo -e "${C}____________________________________________________________${R}"
-    echo -e "${C}  MPL PRO v3.6.0 | OFFLINE PLAYER                          ${R}"
+    echo -e "${C}  MPL PRO v3.6.1 | OFFLINE PLAYER                          ${R}"
     echo -e "${C}____________________________________________________________${R}"
     echo -e "${Y}  4 / 6  : Volume down / up              ${R}"
     echo -e "${Y}  , / .  : Seek -10 / +10 sec            ${R}"
@@ -751,18 +753,46 @@ FAVEOF
     return $exit_code
 }
 
-# Ask for the sample length in seconds (Enter or an invalid answer = the last
-# value) and store it in TSAMPLE (active) and SAMPLE_LAST (default offered)
+# Ask for the sample length in seconds (Enter or 0 = the last value) and store
+# it in TSAMPLE (active) and SAMPLE_LAST (default offered).
+# ESC cancels: nothing is changed and the function returns 1.
+# Input is read key by key, so ESC works at once, without Enter.
 _ask_sample_secs() {
-    local new_s
-    echo -ne "${G}Sample length in seconds [${SAMPLE_LAST}]: ${R}"
-    read -r new_s
-    new_s=$(echo "$new_s" | tr -cd '0-9')
-    if [[ -z "$new_s" ]] || (( 10#$new_s == 0 )); then
-        new_s=$SAMPLE_LAST
-    fi
-    TSAMPLE=$((10#$new_s))
-    SAMPLE_LAST=$TSAMPLE
+    local new_s="" ch rest
+    echo -ne "${G}Sample length in seconds [${SAMPLE_LAST}] (ESC = cancel): ${R}"
+    while IFS= read -r -s -n 1 ch; do
+        case "$ch" in
+            "")                     # Enter
+                echo
+                if [[ -z "$new_s" ]] || (( 10#$new_s == 0 )); then
+                    new_s=$SAMPLE_LAST
+                fi
+                TSAMPLE=$((10#$new_s))
+                SAMPLE_LAST=$TSAMPLE
+                return 0
+                ;;
+            $'\e')                  # ESC
+                # arrows etc. also start with ESC: swallow the rest of them
+                while read -r -s -n 1 -t 0.05 rest; do :; done
+                break
+                ;;
+            $'\x7f'|$'\b')          # BackSpace
+                if [[ -n "$new_s" ]]; then
+                    new_s=${new_s%?}
+                    echo -ne "\b \b"
+                fi
+                ;;
+            [0-9])
+                if (( ${#new_s} < 5 )); then
+                    new_s+=$ch
+                    echo -n "$ch"
+                fi
+                ;;
+        esac
+    done
+    echo -e "\n${Y}Cancelled${R}"
+    sleep 0.3
+    return 1
 }
 
 # Exit codes of mpv handled here:
@@ -885,7 +915,7 @@ _play_with_refresh() {
 
         elif [[ $exit_code -eq 49 ]]; then
             # s: new sample length (an empty or invalid answer keeps the old
-            # one); the current track restarts with it
+            # one, so does ESC); the current track restarts with it
             start_idx=$cur_idx
             run_mode="normal"
             echo
@@ -905,6 +935,7 @@ _play_with_refresh() {
                 echo -e "${G}Mode: normal${R}"; sleep 0.5
             else
                 # normal -> sample: the track restarts as a sample
+                # (ESC: stay in normal mode, resume from the saved position)
                 _ask_sample_secs
             fi
             continue
@@ -1024,9 +1055,9 @@ _handle_mode() {
             _play_with_refresh 0
             ;;
         2)
-            _ask_sample_secs
-            # start playing at once from the first track (like 'a')
-            _play_with_refresh 0
+            # start playing at once from the first track (like 'a');
+            # ESC goes back to the menu
+            _ask_sample_secs && _play_with_refresh 0
             ;;
     esac
 }
