@@ -4,7 +4,9 @@ WILGA_ENV="${WILGA_ENV:-$HOME/wilga-env}"
 source "$WILGA_ENV/bin/activate" 2>/dev/null
 
 # ========================================================================
-# UCZ v9.3 - Wilga Edition + Wake Lock Support + Real-time Record
+# UCZ v9.4 - Wilga Edition + Wake Lock Support + Real-time Record
+#
+# v9.4: terminal echo is restored after recording and after Ctrl+C.
 #
 # v9.3: the extracted text is also saved as /tmp/ucz_wilgacache_rec.txt or _say.txt.
 #
@@ -42,6 +44,8 @@ REALTIME_PCT=100         # Throttle level in percent of real-time (100 = 1:1)
 OUTPUT_FILE=""
 
 PROD_PID=""              # PID of the live-mode audio producer
+KBD_PID=""               # PID of the recording keyboard handler
+TTY_STATE=""             # terminal settings saved before recording
 PROD_FD=""               # file descriptor mpv reads the producer output from
 
 # Colors
@@ -134,8 +138,19 @@ stop_producer() {
     return 0
 }
 
+# --- TERMINAL RESTORE ---
+# Puts back the settings saved before the keyboard handler turned echo off.
+restore_tty() {
+    if [ -n "$TTY_STATE" ]; then
+        stty "$TTY_STATE" 2>/dev/null </dev/tty
+        TTY_STATE=""
+    fi
+}
+
 cleanup() {
     stop_producer
+    [ -n "$KBD_PID" ] && kill "$KBD_PID" 2>/dev/null
+    restore_tty
     release_wakelock
     if [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ]; then
         pkill -f "$WORKDIR/" 2>/dev/null
@@ -365,7 +380,7 @@ main() {
 
     if [ -z "$1" ]; then
         echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
-        echo -e "${YELLOW}🎙️  UCZ v9.3 - Universal TTS Reader (Wilga + Wake Lock + Real-time Record)${NC}"
+        echo -e "${YELLOW}🎙️  UCZ v9.4 - Universal TTS Reader (Wilga + Wake Lock + Real-time Record)${NC}"
         echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
         echo -e "${GREEN}Usage:${NC}"
         echo -e "  ${YELLOW}ucz file.txt${NC}                              # Read aloud (live)"
@@ -595,8 +610,9 @@ main() {
         local timer_pid=$!
 
         # Keyboard pause handler
+        TTY_STATE=$(stty -g 2>/dev/null </dev/tty)
         (
-            stty -icanon -echo min 1 time 0 </dev/tty
+            stty -icanon -echo min 0 time 5 </dev/tty
             while kill -0 $pipeline_pid 2>/dev/null; do
                 char=$(dd bs=1 count=1 2>/dev/null </dev/tty)
                 if [ "$char" = " " ] || [ "$char" = "p" ] || [ "$char" = "P" ]; then
@@ -637,11 +653,14 @@ main() {
             stty sane </dev/tty
         ) &
         local kbd_pid=$!
+        KBD_PID=$kbd_pid
 
         wait $pipeline_pid
         local exit_code=$?
         kill $kbd_pid 2>/dev/null
         wait $kbd_pid 2>/dev/null
+        KBD_PID=""
+        restore_tty
         kill $timer_pid 2>/dev/null
         wait $timer_pid 2>/dev/null
         rm -f "$PAUSE_FLAG"
